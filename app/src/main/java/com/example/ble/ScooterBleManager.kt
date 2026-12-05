@@ -14,7 +14,10 @@ import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
@@ -22,6 +25,7 @@ import androidx.core.content.ContextCompat
 import com.example.model.BleConnectionState
 import com.example.model.CallStatus
 import com.example.model.ClusterImageTarget
+import com.example.model.CollectedCharSnapshot
 import com.example.model.GattCharacteristicInfo
 import com.example.model.GattServiceInfo
 import com.example.model.HexPacketLog
@@ -32,7 +36,9 @@ import com.example.model.NavigationState
 import com.example.model.PacketDirection
 import com.example.model.ProtocolProfile
 import com.example.model.ScannedScooterDevice
+import com.example.model.ScooterDeviceInfo
 import com.example.model.ScooterTelemetry
+import com.example.model.SyncStatusState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -49,16 +55,19 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Calendar
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Singleton BLE GATT Client Engine for TVS iQube & BLE scooter clusters.
- * Handles BLE scanning, auto-connect, MTU negotiation, GATT service discovery,
- * CCCD notification subscriptions, serialized packet writes, chunked image upload,
- * and live raw TX/RX hex inspection.
+ * Handles BLE scanning + bonded devices, reliable direct connect with GATT-133 retry,
+ * bonding/pairing observation, MTU negotiation with fallback service discovery,
+ * CCCD notification subscriptions, serialized packet writes, and chunked image upload.
  */
 @SuppressLint("MissingPermission")
 class ScooterBleManager(private val appContext: Context) {
@@ -66,6 +75,8 @@ class ScooterBleManager(private val appContext: Context) {
     companion object {
         private const val TAG = "ScooterBleManager"
         private const val MAX_LOG_ENTRIES = 120
+        private const val MAX_CONNECT_RETRIES = 2
+        private const val CONNECT_TIMEOUT_MS = 15_000L
         private val IQUBE_NAME_KEYWORDS = listOf("iqube", "tvs", "smartx", "scooter", "cluster")
 
         @Volatile
@@ -86,6 +97,9 @@ class ScooterBleManager(private val appContext: Context) {
     private val _connectionState = MutableStateFlow(BleConnectionState.DISCONNECTED)
     val connectionState: StateFlow<BleConnectionState> = _connectionState.asStateFlow()
 
+    private val _connectionStatusDetail = MutableStateFlow("Tap Connect to pair via BLE")
+    val connectionStatusDetail: StateFlow<String> = _connectionStatusDetail.asStateFlow()
+
     private val _connectedDeviceName = MutableStateFlow<String?>(null)
     val connectedDeviceName: StateFlow<String?> = _connectedDeviceName.asStateFlow()
 
@@ -100,6 +114,12 @@ class ScooterBleManager(private val appContext: Context) {
 
     private val _telemetry = MutableStateFlow(ScooterTelemetry())
     val telemetry: StateFlow<ScooterTelemetry> = _telemetry.asStateFlow()
+
+    private val _deviceInfo = MutableStateFlow(ScooterDeviceInfo())
+    val deviceInfo: StateFlow<ScooterDeviceInfo> = _deviceInfo.asStateFlow()
+
+    private val _syncStatus = MutableStateFlow(SyncStatusState())
+    val syncStatus: StateFlow<SyncStatusState> = _syncStatus.asStateFlow()
 
     private val _transferProgress = MutableStateFlow(ImageTransferProgress())
     val transferProgress: StateFlow<ImageTransferProgress> = _transferProgress.asStateFlow()
@@ -116,6 +136,20 @@ class ScooterBleManager(private val appContext: Context) {
     @Volatile
     var activeProfile: ProtocolProfile = ProtocolProfile()
 
+    @Volatile
+    var desiredWelcomeName: String = "Rider"
+
+    @Volatile
+    var userRequestedDisconnect: Boolean = false
+        private set
+
+    // Queue of edits made while offline — automatically flushed to scooter upon BLE connect
+    private data class PendingEdit(val label: String, val packetProvider: () -> ByteArray)
+    private val pendingEdits = ConcurrentHashMap<String, PendingEdit>()
+
+    // Cache actual scanned/bonded BluetoothDevice objects to preserve BLE address type (public vs random)
+    private val cachedDevices = ConcurrentHashMap<String, BluetoothDevice>()
+
     private var bluetoothGatt: BluetoothGatt? = null
     private var activeWriteChar: BluetoothGattCharacteristic? = null
     private var activeMediaChar: BluetoothGattCharacteristic? = null
@@ -123,13 +157,70 @@ class ScooterBleManager(private val appContext: Context) {
     private var batteryLevelChar: BluetoothGattCharacteristic? = null
 
     private var scanJob: Job? = null
+    private var connectJob: Job? = null
+    private var connectTimeoutJob: Job? = null
+    private var mtuFallbackJob: Job? = null
+    private var fullSyncJob: Job? = null
     private var transferJob: Job? = null
     private var rssiJob: Job? = null
 
+    private var currentConnectRetry = 0
+    private var targetConnectAddress: String? = null
+    private var targetConnectName: String? = null
+    private val servicesDiscoveryStarted = AtomicBoolean(false)
+
     private val writeMutex = Mutex()
     private var pendingWriteDeferred: CompletableDeferred<Boolean>? = null
+    private var pendingReadDeferred: CompletableDeferred<ByteArray?>? = null
     private var pendingDescriptorDeferred: CompletableDeferred<Boolean>? = null
     private val logIdGen = AtomicLong(1L)
+
+    private val bondReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothDevice.ACTION_BOND_STATE_CHANGED) return
+            val device: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+            }
+            val bondState = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
+            val addr = device?.address ?: return
+            if (addr != _connectedDeviceAddress.value && addr != targetConnectAddress) return
+
+            when (bondState) {
+                BluetoothDevice.BOND_BONDING -> {
+                    _connectionStatusDetail.value = "Pairing… Confirm PIN on scooter TFT / phone"
+                    appendLog(PacketDirection.INFO, "BOND", "", "Bonding started with $addr")
+                }
+                BluetoothDevice.BOND_BONDED -> {
+                    _connectionStatusDetail.value = "Paired! Discovering scooter services…"
+                    appendLog(PacketDirection.INFO, "BOND", "", "Bonding succeeded with $addr")
+                    val gatt = bluetoothGatt
+                    if (gatt != null && _connectionState.value == BleConnectionState.CONNECTED) {
+                        scope.launch {
+                            delay(300L)
+                            withContext(Dispatchers.Main) {
+                                runCatching { gatt.discoverServices() }
+                            }
+                        }
+                    }
+                }
+                BluetoothDevice.BOND_NONE -> {
+                    appendLog(PacketDirection.INFO, "BOND", "", "Bonding not completed for $addr")
+                }
+            }
+        }
+    }
+
+    init {
+        val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            appContext.registerReceiver(bondReceiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            appContext.registerReceiver(bondReceiver, filter)
+        }
+    }
 
     fun isBluetoothEnabled(): Boolean = bluetoothAdapter?.isEnabled == true
 
@@ -153,6 +244,41 @@ class ScooterBleManager(private val appContext: Context) {
         _packetLogs.value = emptyList()
     }
 
+    /** Loads already-paired Bluetooth devices from Android Settings so bonded iQubes show immediately. */
+    fun loadBondedDevices() {
+        if (!hasBlePermissions()) return
+        val bonded = runCatching { bluetoothAdapter?.bondedDevices.orEmpty() }.getOrDefault(emptySet())
+        if (bonded.isEmpty()) return
+
+        val bondedUi = bonded.mapNotNull { dev ->
+            val addr = dev.address ?: return@mapNotNull null
+            cachedDevices[addr] = dev
+            val name = dev.name ?: "Paired Device"
+            val likely = IQUBE_NAME_KEYWORDS.any { name.contains(it, ignoreCase = true) }
+            // Include BLE, Dual-mode, Unknown-type, or any iQube/TVS-named paired device
+            val isBleCapable = dev.type != BluetoothDevice.DEVICE_TYPE_CLASSIC || likely
+            if (!isBleCapable) return@mapNotNull null
+            ScannedScooterDevice(
+                name = name,
+                address = addr,
+                rssi = -50,
+                isLikelyIqube = likely,
+                isBonded = true
+            )
+        }
+
+        if (bondedUi.isNotEmpty()) {
+            _scannedDevices.update { current ->
+                val merged = (current.filterNot { existing -> bondedUi.any { it.address == existing.address } } + bondedUi)
+                merged.sortedWith(
+                    compareByDescending<ScannedScooterDevice> { it.isLikelyIqube }
+                        .thenByDescending { it.isBonded }
+                        .thenByDescending { it.rssi }
+                )
+            }
+        }
+    }
+
     fun startScan(durationMs: Long = 15_000L) {
         if (!hasBlePermissions()) {
             _bluetoothError.value = "Bluetooth permissions required to scan for your iQube."
@@ -172,8 +298,11 @@ class ScooterBleManager(private val appContext: Context) {
         stopScan()
         _bluetoothError.value = null
         _scannedDevices.value = emptyList()
+        loadBondedDevices()
+
         if (_connectionState.value == BleConnectionState.DISCONNECTED) {
             _connectionState.value = BleConnectionState.SCANNING
+            _connectionStatusDetail.value = "Scanning nearby BLE scooters…"
         }
         appendLog(PacketDirection.INFO, "SCAN", "", "Started BLE scan (${durationMs / 1000}s)")
 
@@ -186,6 +315,7 @@ class ScooterBleManager(private val appContext: Context) {
         }.onFailure { err ->
             _bluetoothError.value = "BLE scan failed: ${err.message}"
             _connectionState.value = BleConnectionState.DISCONNECTED
+            _connectionStatusDetail.value = "Scan failed"
             return
         }
 
@@ -203,9 +333,15 @@ class ScooterBleManager(private val appContext: Context) {
         }
         if (_connectionState.value == BleConnectionState.SCANNING) {
             _connectionState.value = BleConnectionState.DISCONNECTED
+            _connectionStatusDetail.value = "Tap Connect to pair via BLE"
         }
     }
 
+    /**
+     * Connects to a BLE scooter.
+     * IMPORTANT: Always use autoConnect = false for explicit user taps so Android connects
+     * immediately instead of hanging in passive background scan mode.
+     */
     fun connect(address: String, displayName: String? = null, autoConnect: Boolean = false) {
         if (!hasBlePermissions()) {
             _bluetoothError.value = "Bluetooth Connect permission required."
@@ -218,42 +354,134 @@ class ScooterBleManager(private val appContext: Context) {
         }
         if (address.isBlank()) return
 
+        // Avoid cancelling an active handshake to the exact same scooter
+        if ((_connectionState.value == BleConnectionState.CONNECTING ||
+                _connectionState.value == BleConnectionState.CONNECTED) &&
+            _connectedDeviceAddress.value.equals(address, ignoreCase = true)
+        ) {
+            return
+        }
+
+        userRequestedDisconnect = false
+        targetConnectAddress = address
+        targetConnectName = displayName
+        currentConnectRetry = 0
+
+        connectJob?.cancel()
+        connectJob = scope.launch {
+            performConnectAttempt(
+                address = address,
+                displayName = displayName,
+                autoConnect = autoConnect,
+                transport = BluetoothDevice.TRANSPORT_LE
+            )
+        }
+    }
+
+    private suspend fun performConnectAttempt(
+        address: String,
+        displayName: String?,
+        autoConnect: Boolean,
+        transport: Int
+    ) {
+        val adapter = bluetoothAdapter ?: return
+
+        // 1. Stop any active BLE scan and let the radio settle (prevents Android GATT error 133)
         stopScan()
         disconnectInternal(keepStateConnecting = true)
 
-        val device: BluetoothDevice = try {
+        val device: BluetoothDevice = cachedDevices[address] ?: try {
             adapter.getRemoteDevice(address)
         } catch (e: IllegalArgumentException) {
             _bluetoothError.value = "Invalid scooter MAC address: $address"
             _connectionState.value = BleConnectionState.DISCONNECTED
+            _connectionStatusDetail.value = "Invalid MAC address"
             return
         }
 
         _bluetoothError.value = null
         _connectionState.value = BleConnectionState.CONNECTING
         _connectedDeviceAddress.value = address
-        _connectedDeviceName.value = displayName ?: device.name ?: "TVS iQube"
+        val resolvedName = displayName?.takeIf { it.isNotBlank() } ?: device.name ?: "TVS iQube"
+        _connectedDeviceName.value = resolvedName
+        servicesDiscoveryStarted.set(false)
+
+        val transportLabel = if (transport == BluetoothDevice.TRANSPORT_LE) "LE" else "AUTO"
+        _connectionStatusDetail.value = if (currentConnectRetry == 0) {
+            "Connecting to $resolvedName…"
+        } else {
+            "Retrying ($currentConnectRetry/$MAX_CONNECT_RETRIES, $transportLabel)…"
+        }
+
         appendLog(
             PacketDirection.INFO,
             "GATT",
             "",
-            "Connecting to ${_connectedDeviceName.value} ($address, auto=$autoConnect)"
+            "Connecting to $resolvedName ($address, auto=$autoConnect, transport=$transportLabel, bond=${device.bondState})"
         )
 
-        bluetoothGatt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            device.connectGatt(appContext, autoConnect, gattCallback, BluetoothDevice.TRANSPORT_LE)
-        } else {
-            device.connectGatt(appContext, autoConnect, gattCallback)
+        // Critical settle delay after stopScan() / gatt.close() for Xiaomi, Samsung, OnePlus, Realme BLE stacks
+        delay(300L)
+
+        // Initiate connectGatt on Main thread (recommended by Android BLE stack)
+        val gatt = withContext(Dispatchers.Main) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                device.connectGatt(appContext, autoConnect, gattCallback, transport)
+            } else {
+                device.connectGatt(appContext, autoConnect, gattCallback)
+            }
+        }
+
+        if (gatt == null) {
+            _bluetoothError.value = "Android Bluetooth returned null GATT handle. Toggle Bluetooth OFF/ON and retry."
+            _connectionState.value = BleConnectionState.DISCONNECTED
+            _connectionStatusDetail.value = "Connection failed"
+            return
+        }
+
+        bluetoothGatt = gatt
+
+        // Guard against stuck CONNECTING state when using direct connect
+        connectTimeoutJob?.cancel()
+        if (!autoConnect) {
+            connectTimeoutJob = scope.launch {
+                delay(CONNECT_TIMEOUT_MS)
+                if (_connectionState.value == BleConnectionState.CONNECTING && bluetoothGatt === gatt) {
+                    appendLog(PacketDirection.INFO, "GATT", "", "Connection timed out after ${CONNECT_TIMEOUT_MS / 1000}s")
+                    if (currentConnectRetry < MAX_CONNECT_RETRIES) {
+                        currentConnectRetry++
+                        val nextTransport = if (currentConnectRetry == MAX_CONNECT_RETRIES) {
+                            BluetoothDevice.TRANSPORT_AUTO
+                        } else {
+                            BluetoothDevice.TRANSPORT_LE
+                        }
+                        performConnectAttempt(address, resolvedName, autoConnect = false, transport = nextTransport)
+                    } else {
+                        disconnectInternal(keepStateConnecting = false)
+                        _bluetoothError.value =
+                            "Scooter didn't respond (timeout). Keep ignition ON, close official TVS Connect app if running, and retry."
+                        _connectionStatusDetail.value = "Connection timed out"
+                    }
+                }
+            }
         }
     }
 
     fun disconnect() {
+        userRequestedDisconnect = true
+        connectJob?.cancel()
+        connectTimeoutJob?.cancel()
+        mtuFallbackJob?.cancel()
         cancelImageTransfer()
         disconnectInternal(keepStateConnecting = false)
+        _connectionStatusDetail.value = "Disconnected"
         appendLog(PacketDirection.INFO, "GATT", "", "Disconnected by user")
     }
 
     private fun disconnectInternal(keepStateConnecting: Boolean) {
+        connectTimeoutJob?.cancel()
+        mtuFallbackJob?.cancel()
+        fullSyncJob?.cancel()
         rssiJob?.cancel()
         rssiJob = null
         activeWriteChar = null
@@ -261,55 +489,102 @@ class ScooterBleManager(private val appContext: Context) {
         currentTimeChar = null
         batteryLevelChar = null
         pendingWriteDeferred?.complete(false)
+        pendingReadDeferred?.complete(null)
         pendingDescriptorDeferred?.complete(false)
 
-        if (hasBlePermissions()) {
+        val oldGatt = bluetoothGatt
+        bluetoothGatt = null
+        if (oldGatt != null && hasBlePermissions()) {
             runCatching {
-                bluetoothGatt?.disconnect()
-                bluetoothGatt?.close()
+                oldGatt.disconnect()
+                oldGatt.close()
             }
         }
-        bluetoothGatt = null
         _discoveredServices.value = emptyList()
         if (!keepStateConnecting) {
             _connectionState.value = BleConnectionState.DISCONNECTED
             _telemetry.update { it.copy(rssiDbm = null) }
+            _syncStatus.update {
+                it.copy(
+                    isSyncing = false,
+                    syncStepMessage = if (pendingEdits.isNotEmpty()) {
+                        "${pendingEdits.size} edit(s) queued for next connect"
+                    } else {
+                        "Idle"
+                    },
+                    pendingEditsCount = pendingEdits.size
+                )
+            }
+        }
+    }
+
+    /** Clears Android's internal GATT attribute cache to recover from error 133 / stale services. */
+    private fun refreshGattCache(gatt: BluetoothGatt) {
+        runCatching {
+            val method = gatt.javaClass.getMethod("refresh")
+            method.invoke(gatt)
         }
     }
 
     fun rebindProtocolCharacteristics(profile: ProtocolProfile) {
+        val oldProfile = activeProfile
         activeProfile = profile
         val gatt = bluetoothGatt ?: return
-        resolveCharacteristics(gatt)
+        if (_connectionState.value == BleConnectionState.CONNECTED &&
+            (oldProfile.commandWriteCharUuid != profile.commandWriteCharUuid ||
+                oldProfile.telemetryNotifyCharUuid != profile.telemetryNotifyCharUuid ||
+                oldProfile.mediaTransferCharUuid != profile.mediaTransferCharUuid)
+        ) {
+            resolveCharacteristics(gatt)
+        }
     }
 
-    // --- High-level Scooter Commands ---
-
-    fun syncTimeAndDate() {
-        scope.launch {
-            val now = Calendar.getInstance()
-            val ctsChar = currentTimeChar
-            var sent = false
-            if (ctsChar != null) {
-                val sigBytes = IqubeBleProtocol.encodeStandardCurrentTime(now)
-                sent = writeCharacteristic(ctsChar, sigBytes, "Time Sync (0x2A2B)")
-            }
-            val cmdChar = activeWriteChar
-            if (cmdChar != null) {
-                val customBytes = IqubeBleProtocol.encodeClusterTimeSync(now)
-                sent = writeCharacteristic(cmdChar, customBytes, "Cluster Time & Date Sync") || sent
-            }
-            if (sent) {
-                _telemetry.update { it.copy(lastTimeSyncedMs = System.currentTimeMillis()) }
-            } else {
-                appendLog(
-                    PacketDirection.INFO,
-                    "TIME",
-                    IqubeBleProtocol.bytesToHexString(IqubeBleProtocol.encodeClusterTimeSync(now)),
-                    "Encoded time frame (connect scooter to transmit)"
+    fun requestFullSyncNow() {
+        val gatt = bluetoothGatt
+        if (gatt != null && _connectionState.value == BleConnectionState.CONNECTED) {
+            resolveCharacteristics(gatt)
+        } else {
+            _syncStatus.update {
+                it.copy(
+                    syncStepMessage = "Connect scooter to sync",
+                    pendingEditsCount = pendingEdits.size
                 )
             }
         }
+    }
+
+    // --- High-level Scooter Commands & Bidirectional Edit Sync ---
+
+    fun syncTimeAndDate() {
+        scope.launch {
+            syncTimeAndDateSuspend()
+        }
+    }
+
+    private suspend fun syncTimeAndDateSuspend(): Boolean {
+        val now = Calendar.getInstance()
+        val ctsChar = currentTimeChar
+        var sent = false
+        if (ctsChar != null) {
+            val sigBytes = IqubeBleProtocol.encodeStandardCurrentTime(now)
+            sent = writeCharacteristic(ctsChar, sigBytes, "Time Sync (0x2A2B)")
+        }
+        val cmdChar = activeWriteChar
+        if (cmdChar != null) {
+            val customBytes = IqubeBleProtocol.encodeClusterTimeSync(now)
+            sent = writeCharacteristic(cmdChar, customBytes, "Cluster Time & Date Sync") || sent
+        }
+        if (sent) {
+            _telemetry.update { it.copy(lastTimeSyncedMs = System.currentTimeMillis()) }
+        } else {
+            appendLog(
+                PacketDirection.INFO,
+                "TIME",
+                IqubeBleProtocol.bytesToHexString(IqubeBleProtocol.encodeClusterTimeSync(now)),
+                "Encoded time frame (connect scooter to transmit)"
+            )
+        }
+        return sent
     }
 
     fun sendCallAlert(status: CallStatus, callerName: String?, callerNumber: String?) {
@@ -344,9 +619,59 @@ class ScooterBleManager(private val appContext: Context) {
     }
 
     fun sendWelcomeName(name: String) {
+        val trimmed = name.trim().take(20)
+        desiredWelcomeName = trimmed
+        queueOrWriteEditableSetting(
+            key = "welcome_name",
+            label = "Welcome Name -> \"$trimmed\"",
+            packetProvider = { IqubeBleProtocol.encodeWelcomeName(trimmed, activeProfile) }
+        )
+    }
+
+    fun sendTpmsThresholds(frontMinPsi: Float, rearMinPsi: Float) {
+        queueOrWriteEditableSetting(
+            key = "tpms_thresholds",
+            label = "TPMS Thresholds (F:${frontMinPsi.toInt()} / R:${rearMinPsi.toInt()} PSI)",
+            packetProvider = { IqubeBleProtocol.encodeTpmsThresholds(frontMinPsi, rearMinPsi) }
+        )
+    }
+
+    private fun queueOrWriteEditableSetting(
+        key: String,
+        label: String,
+        packetProvider: () -> ByteArray
+    ) {
         scope.launch {
-            val packet = IqubeBleProtocol.encodeWelcomeName(name, activeProfile)
-            writeCommandOrLog(packet, "Welcome Name -> \"$name\"")
+            val packet = packetProvider()
+            val cmdChar = activeWriteChar
+            if (cmdChar != null && _connectionState.value == BleConnectionState.CONNECTED) {
+                val ok = writeCharacteristic(cmdChar, packet, "Sync Edit: $label")
+                if (ok) {
+                    pendingEdits.remove(key)
+                    _syncStatus.update {
+                        it.copy(
+                            pendingEditsCount = pendingEdits.size,
+                            lastSyncedEditNote = "Synced: $label",
+                            lastFullSyncMs = System.currentTimeMillis()
+                        )
+                    }
+                    return@launch
+                }
+            }
+            // Queue for immediate auto-sync as soon as scooter connects
+            pendingEdits[key] = PendingEdit(label, packetProvider)
+            appendLog(
+                PacketDirection.INFO,
+                "SYNC-Q",
+                IqubeBleProtocol.bytesToHexString(packet),
+                "Queued edit ($label) — auto-syncs when BLE connects"
+            )
+            _syncStatus.update {
+                it.copy(
+                    pendingEditsCount = pendingEdits.size,
+                    lastSyncedEditNote = "Queued for scooter: $label"
+                )
+            }
         }
     }
 
@@ -403,7 +728,6 @@ class ScooterBleManager(private val appContext: Context) {
         transferJob = scope.launch {
             val payload = image.compressedBytes
             val mtu = _telemetry.value.negotiatedMtu.coerceAtLeast(23)
-            // Reserve 3 bytes ATT header + 7 bytes framing overhead
             val chunkDataSize = (mtu - 10).coerceIn(16, 480)
             val totalChunks = (payload.size + chunkDataSize - 1) / chunkDataSize
             val startTimeMs = System.currentTimeMillis()
@@ -582,6 +906,26 @@ class ScooterBleManager(private val appContext: Context) {
         ok
     }
 
+    private suspend fun readCharacteristic(
+        characteristic: BluetoothGattCharacteristic
+    ): ByteArray? = writeMutex.withLock {
+        val gatt = bluetoothGatt ?: return null
+        if (!hasBlePermissions()) return null
+
+        val deferred = CompletableDeferred<ByteArray?>()
+        pendingReadDeferred = deferred
+
+        val initiated = runCatching { gatt.readCharacteristic(characteristic) }.getOrDefault(false)
+        if (!initiated) {
+            pendingReadDeferred = null
+            return null
+        }
+
+        val data = withTimeoutOrNull(2_000L) { deferred.await() }
+        pendingReadDeferred = null
+        data
+    }
+
     private suspend fun enableNotifications(characteristic: BluetoothGattCharacteristic): Boolean =
         writeMutex.withLock {
             val gatt = bluetoothGatt ?: return false
@@ -633,6 +977,24 @@ class ScooterBleManager(private val appContext: Context) {
         return null
     }
 
+    private fun triggerDiscoverServicesOnce(gatt: BluetoothGatt) {
+        if (!servicesDiscoveryStarted.compareAndSet(false, true)) return
+        mtuFallbackJob?.cancel()
+        scope.launch {
+            // Brief settle delay prevents service discovery failures on clusters initiating bonding
+            delay(250L)
+            if (bluetoothGatt === gatt && _connectionState.value == BleConnectionState.CONNECTED) {
+                _connectionStatusDetail.value = "Discovering scooter services…"
+                withContext(Dispatchers.Main) {
+                    val started = runCatching { gatt.discoverServices() }.getOrDefault(false)
+                    if (!started) {
+                        appendLog(PacketDirection.INFO, "GATT", "", "discoverServices() returned false")
+                    }
+                }
+            }
+        }
+    }
+
     private fun resolveCharacteristics(gatt: BluetoothGatt) {
         val services = gatt.services.orEmpty()
         val uiServices = services.map { service ->
@@ -657,14 +1019,13 @@ class ScooterBleManager(private val appContext: Context) {
             )
         }
         _discoveredServices.value = uiServices
+        _connectionStatusDetail.value = "BLE Linked • ${services.size} GATT services"
 
-        // Standard SIG characteristics
         batteryLevelChar = gatt.getService(IqubeBleProtocol.BATTERY_SERVICE_UUID)
             ?.getCharacteristic(IqubeBleProtocol.BATTERY_LEVEL_CHAR_UUID)
         currentTimeChar = gatt.getService(IqubeBleProtocol.CURRENT_TIME_SERVICE_UUID)
             ?.getCharacteristic(IqubeBleProtocol.CURRENT_TIME_CHAR_UUID)
 
-        // Resolve user-mapped or auto-detected custom writable & notify characteristics
         val allChars = services.flatMap { it.characteristics }
         activeWriteChar = activeProfile.commandWriteCharUuid.takeIf { it.isNotBlank() }
             ?.let { findCharByUuid(it) }
@@ -684,29 +1045,164 @@ class ScooterBleManager(private val appContext: Context) {
             activeProfile.telemetryNotifyCharUuid.takeIf { it.isNotBlank() }
                 ?.let { findCharByUuid(it) }
                 ?.let { add(it) }
-                ?: allChars.filter { ch ->
-                    ((ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 ||
-                        (ch.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) &&
-                        ch.uuid != IqubeBleProtocol.BATTERY_LEVEL_CHAR_UUID
-                }.take(3).forEach { add(it) }
+            allChars.filter { ch ->
+                (ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 ||
+                    (ch.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
+            }.forEach { add(it) }
         }.distinctBy { it.uuid }
 
-        scope.launch {
-            batteryLevelChar?.let { batt ->
-                runCatching { gatt.readCharacteristic(batt) }
-                delay(150)
+        // Prioritize Device Info & Battery reads first, then collect all other readable characteristics
+        val prioritizedReadUuids = setOf(
+            IqubeBleProtocol.DEVICE_NAME_CHAR_UUID,
+            IqubeBleProtocol.MANUFACTURER_NAME_CHAR_UUID,
+            IqubeBleProtocol.MODEL_NUMBER_CHAR_UUID,
+            IqubeBleProtocol.SERIAL_NUMBER_CHAR_UUID,
+            IqubeBleProtocol.FIRMWARE_REV_CHAR_UUID,
+            IqubeBleProtocol.HARDWARE_REV_CHAR_UUID,
+            IqubeBleProtocol.SOFTWARE_REV_CHAR_UUID,
+            IqubeBleProtocol.BATTERY_LEVEL_CHAR_UUID
+        )
+        val readableChars = allChars
+            .filter { (it.properties and BluetoothGattCharacteristic.PROPERTY_READ) != 0 }
+            .distinctBy { it.uuid }
+            .sortedByDescending { it.uuid in prioritizedReadUuids }
+
+        fullSyncJob?.cancel()
+        fullSyncJob = scope.launch {
+            _syncStatus.update {
+                it.copy(
+                    isSyncing = true,
+                    syncStepMessage = "Collecting scooter info (${readableChars.size} fields)…",
+                    pendingEditsCount = pendingEdits.size
+                )
+            }
+
+            // 1. Collect all scooter info & readable characteristic values
+            var collectedCount = 0
+            for (ch in readableChars) {
+                if (_connectionState.value != BleConnectionState.CONNECTED) break
+                val bytes = readCharacteristic(ch)
+                if (bytes != null) collectedCount++
+                delay(60L)
+            }
+
+            // 2. Subscribe to ALL notify/indicate characteristics for live telemetry streaming
+            _syncStatus.update {
+                it.copy(syncStepMessage = "Subscribing to ${notifyTargets.size} live streams…")
             }
             for (ch in notifyTargets) {
+                if (_connectionState.value != BleConnectionState.CONNECTED) break
                 enableNotifications(ch)
-                delay(120)
+                delay(80L)
             }
-            // Auto-sync clock on connect
-            syncTimeAndDate()
+
+            // 3. Push phone -> scooter sync: Time/Date, Telemetry Poll, Welcome Name, TPMS & Queued Edits
+            _syncStatus.update {
+                it.copy(syncStepMessage = "Syncing time & user edits to scooter…")
+            }
+            syncTimeAndDateSuspend()
+
+            val cmdChar = activeWriteChar
+            if (cmdChar != null && _connectionState.value == BleConnectionState.CONNECTED) {
+                // Request fresh telemetry snapshot from cluster
+                writeCharacteristic(
+                    cmdChar,
+                    IqubeBleProtocol.encodeTelemetryPollRequest(),
+                    "Telemetry Refresh Poll"
+                )
+                delay(80L)
+
+                // Sync Welcome Name if not already queued in pendingEdits
+                if (!pendingEdits.containsKey("welcome_name") && desiredWelcomeName.isNotBlank()) {
+                    writeCharacteristic(
+                        cmdChar,
+                        IqubeBleProtocol.encodeWelcomeName(desiredWelcomeName, activeProfile),
+                        "Auto-Sync Welcome Name -> \"$desiredWelcomeName\""
+                    )
+                    delay(80L)
+                }
+
+                // Flush all edits made while disconnected
+                val queuedEntries = pendingEdits.entries.toList()
+                for ((key, edit) in queuedEntries) {
+                    if (_connectionState.value != BleConnectionState.CONNECTED) break
+                    val ok = writeCharacteristic(cmdChar, edit.packetProvider(), "Flush Edit: ${edit.label}")
+                    if (ok) {
+                        pendingEdits.remove(key)
+                    }
+                    delay(80L)
+                }
+            }
+
+            val now = System.currentTimeMillis()
+            _syncStatus.update {
+                it.copy(
+                    isSyncing = false,
+                    syncStepMessage = "Synced • $collectedCount info fields collected",
+                    lastFullSyncMs = now,
+                    pendingEditsCount = pendingEdits.size
+                )
+            }
+            _connectionStatusDetail.value = "Synced • ${services.size} services • $collectedCount fields"
+            appendLog(
+                PacketDirection.INFO,
+                "SYNC",
+                "",
+                "Full bidirectional sync complete ($collectedCount read, ${notifyTargets.size} subscribed)"
+            )
         }
     }
 
     private fun handleIncomingBytes(uuid: UUID, value: ByteArray) {
         val hex = IqubeBleProtocol.bytesToHexString(value)
+        val utf8 = IqubeBleProtocol.bytesToPrintableUtf8(value)
+        val now = System.currentTimeMillis()
+
+        // Capture Device Information & Characteristic Snapshot for inspection
+        val snapshot = CollectedCharSnapshot(
+            uuid = uuid.toString(),
+            shortUuid = IqubeBleProtocol.shortUuid(uuid),
+            label = IqubeBleProtocol.characteristicDisplayName(uuid),
+            hexValue = hex,
+            utf8Value = utf8,
+            updatedAtMs = now
+        )
+        _deviceInfo.update { info ->
+            val updatedList = (listOf(snapshot) + info.characteristicSnapshots.filterNot { it.uuid == snapshot.uuid })
+                .take(40)
+            when (uuid) {
+                IqubeBleProtocol.DEVICE_NAME_CHAR_UUID -> info.copy(
+                    deviceName = utf8.ifBlank { info.deviceName },
+                    characteristicSnapshots = updatedList
+                )
+                IqubeBleProtocol.MANUFACTURER_NAME_CHAR_UUID -> info.copy(
+                    manufacturer = utf8.ifBlank { info.manufacturer },
+                    characteristicSnapshots = updatedList
+                )
+                IqubeBleProtocol.MODEL_NUMBER_CHAR_UUID -> info.copy(
+                    modelNumber = utf8.ifBlank { info.modelNumber },
+                    characteristicSnapshots = updatedList
+                )
+                IqubeBleProtocol.SERIAL_NUMBER_CHAR_UUID -> info.copy(
+                    serialNumber = utf8.ifBlank { info.serialNumber },
+                    characteristicSnapshots = updatedList
+                )
+                IqubeBleProtocol.FIRMWARE_REV_CHAR_UUID -> info.copy(
+                    firmwareVersion = utf8.ifBlank { info.firmwareVersion },
+                    characteristicSnapshots = updatedList
+                )
+                IqubeBleProtocol.HARDWARE_REV_CHAR_UUID -> info.copy(
+                    hardwareVersion = utf8.ifBlank { info.hardwareVersion },
+                    characteristicSnapshots = updatedList
+                )
+                IqubeBleProtocol.SOFTWARE_REV_CHAR_UUID -> info.copy(
+                    softwareVersion = utf8.ifBlank { info.softwareVersion },
+                    characteristicSnapshots = updatedList
+                )
+                else -> info.copy(characteristicSnapshots = updatedList)
+            }
+        }
+
         val decoded = IqubeBleProtocol.decodeIncomingPacket(uuid, value, activeProfile)
         val note = when (decoded) {
             is IqubeBleProtocol.DecodedNotification.BatteryLevel ->
@@ -719,12 +1215,11 @@ class ScooterBleManager(private val appContext: Context) {
                 "Cluster Speed: ${decoded.speedKmh.toInt()} km/h"
             is IqubeBleProtocol.DecodedNotification.JoystickEvent ->
                 "Joystick: ${decoded.command.name}"
-            null -> "Raw RX (${value.size}B)"
+            null -> if (utf8.isNotBlank()) "${IqubeBleProtocol.characteristicDisplayName(uuid)}: $utf8" else "Raw RX (${value.size}B)"
         }
 
         appendLog(PacketDirection.RX, IqubeBleProtocol.shortUuid(uuid), hex, note)
 
-        val now = System.currentTimeMillis()
         when (decoded) {
             is IqubeBleProtocol.DecodedNotification.BatteryLevel -> {
                 _telemetry.update { it.copy(batteryPercent = decoded.percent, lastPacketReceivedMs = now) }
@@ -782,22 +1277,35 @@ class ScooterBleManager(private val appContext: Context) {
         }
     }
 
+    private fun humanReadableGattError(status: Int): String = when (status) {
+        133 -> "BLE Error 133 (GATT busy/rejected). Close official TVS Connect app if running, keep ignition ON, and retry."
+        8 -> "Connection timeout (status 8) — scooter out of range or went to sleep."
+        19 -> "Scooter closed connection (status 19) — pairing PIN or single-client limit (close TVS Connect app)."
+        22 -> "Phone terminated BLE link (status 22) — check Bluetooth pairing in Settings."
+        62 -> "Failed to establish BLE link (status 62) — move closer to scooter and retry."
+        else -> "BLE disconnected with status $status. Check Bluetooth pairing or close TVS Connect app."
+    }
+
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val device = result.device ?: return
             val address = device.address ?: return
+            cachedDevices[address] = device
             val name = result.scanRecord?.deviceName ?: device.name ?: "BLE Device"
             val likely = IQUBE_NAME_KEYWORDS.any { name.contains(it, ignoreCase = true) }
+            val bonded = device.bondState == BluetoothDevice.BOND_BONDED
 
             _scannedDevices.update { current ->
                 val updated = current.filterNot { it.address == address } + ScannedScooterDevice(
                     name = name,
                     address = address,
                     rssi = result.rssi,
-                    isLikelyIqube = likely
+                    isLikelyIqube = likely,
+                    isBonded = bonded
                 )
                 updated.sortedWith(
                     compareByDescending<ScannedScooterDevice> { it.isLikelyIqube }
+                        .thenByDescending { it.isBonded }
                         .thenByDescending { it.rssi }
                 )
             }
@@ -806,26 +1314,94 @@ class ScooterBleManager(private val appContext: Context) {
         override fun onScanFailed(errorCode: Int) {
             _bluetoothError.value = "BLE Scan error code: $errorCode"
             _connectionState.value = BleConnectionState.DISCONNECTED
+            _connectionStatusDetail.value = "Scan error ($errorCode)"
         }
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             Log.d(TAG, "onConnectionStateChange status=$status newState=$newState")
+            connectTimeoutJob?.cancel()
+
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                currentConnectRetry = 0
+                _bluetoothError.value = null
                 _connectionState.value = BleConnectionState.CONNECTED
+                _connectionStatusDetail.value = "Connected! Negotiating MTU…"
                 appendLog(PacketDirection.INFO, "GATT", "", "Connected! Requesting MTU 517…")
-                gatt.requestMtu(517)
                 startRssiPolling(gatt)
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+
+                // Request higher MTU, with guaranteed fallback to discoverServices() if scooter ignores MTU
+                val mtuRequested = runCatching { gatt.requestMtu(517) }.getOrDefault(false)
+                if (!mtuRequested) {
+                    triggerDiscoverServicesOnce(gatt)
+                } else {
+                    mtuFallbackJob?.cancel()
+                    mtuFallbackJob = scope.launch {
+                        delay(2_000L)
+                        if (!servicesDiscoveryStarted.get() && bluetoothGatt === gatt) {
+                            appendLog(PacketDirection.INFO, "MTU", "", "MTU callback timeout — discovering services directly")
+                            triggerDiscoverServicesOnce(gatt)
+                        }
+                    }
+                }
+            } else {
                 rssiJob?.cancel()
-                _connectionState.value = BleConnectionState.DISCONNECTED
-                _discoveredServices.value = emptyList()
-                _telemetry.update { it.copy(rssiDbm = null) }
-                appendLog(PacketDirection.INFO, "GATT", "", "Disconnected (status=$status)")
+                mtuFallbackJob?.cancel()
+                val wasConnecting = _connectionState.value == BleConnectionState.CONNECTING
+                val shouldRetry = !userRequestedDisconnect &&
+                    status != BluetoothGatt.GATT_SUCCESS &&
+                    wasConnecting &&
+                    currentConnectRetry < MAX_CONNECT_RETRIES &&
+                    !targetConnectAddress.isNullOrBlank()
+
+                appendLog(
+                    PacketDirection.INFO,
+                    "GATT",
+                    "",
+                    "Disconnected (status=$status, newState=$newState, retry=$currentConnectRetry)"
+                )
+
+                if (status == 133) {
+                    refreshGattCache(gatt)
+                }
                 runCatching { gatt.close() }
                 if (bluetoothGatt === gatt) {
                     bluetoothGatt = null
+                }
+
+                if (shouldRetry) {
+                    currentConnectRetry++
+                    val retryAddr = targetConnectAddress!!
+                    val retryName = targetConnectName
+                    val nextTransport = if (currentConnectRetry == MAX_CONNECT_RETRIES) {
+                        BluetoothDevice.TRANSPORT_AUTO
+                    } else {
+                        BluetoothDevice.TRANSPORT_LE
+                    }
+                    connectJob?.cancel()
+                    connectJob = scope.launch {
+                        _connectionStatusDetail.value =
+                            "BLE status $status — Retrying ($currentConnectRetry/$MAX_CONNECT_RETRIES)…"
+                        delay(650L)
+                        performConnectAttempt(
+                            address = retryAddr,
+                            displayName = retryName,
+                            autoConnect = false,
+                            transport = nextTransport
+                        )
+                    }
+                } else {
+                    _connectionState.value = BleConnectionState.DISCONNECTED
+                    _discoveredServices.value = emptyList()
+                    _telemetry.update { it.copy(rssiDbm = null) }
+                    if (!userRequestedDisconnect && status != BluetoothGatt.GATT_SUCCESS) {
+                        val msg = humanReadableGattError(status)
+                        _bluetoothError.value = msg
+                        _connectionStatusDetail.value = "Failed (GATT $status)"
+                    } else {
+                        _connectionStatusDetail.value = "Disconnected"
+                    }
                 }
             }
         }
@@ -834,7 +1410,7 @@ class ScooterBleManager(private val appContext: Context) {
             val effectiveMtu = if (status == BluetoothGatt.GATT_SUCCESS) mtu else 23
             _telemetry.update { it.copy(negotiatedMtu = effectiveMtu) }
             appendLog(PacketDirection.INFO, "MTU", "", "Negotiated MTU=$effectiveMtu, discovering services…")
-            gatt.discoverServices()
+            triggerDiscoverServicesOnce(gatt)
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
@@ -848,6 +1424,7 @@ class ScooterBleManager(private val appContext: Context) {
                 resolveCharacteristics(gatt)
             } else {
                 appendLog(PacketDirection.INFO, "GATT", "", "Service discovery failed ($status)")
+                _connectionStatusDetail.value = "Connected (Service discovery status $status)"
             }
         }
 
@@ -875,6 +1452,9 @@ class ScooterBleManager(private val appContext: Context) {
         ) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 handleIncomingBytes(characteristic.uuid, value)
+                pendingReadDeferred?.complete(value)
+            } else {
+                pendingReadDeferred?.complete(null)
             }
         }
 
@@ -884,12 +1464,17 @@ class ScooterBleManager(private val appContext: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
-                status == BluetoothGatt.GATT_SUCCESS
-            ) {
-                @Suppress("DEPRECATION")
-                val value = characteristic.value ?: return
-                handleIncomingBytes(characteristic.uuid, value)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    @Suppress("DEPRECATION")
+                    val value = characteristic.value
+                    if (value != null) {
+                        handleIncomingBytes(characteristic.uuid, value)
+                    }
+                    pendingReadDeferred?.complete(value)
+                } else {
+                    pendingReadDeferred?.complete(null)
+                }
             }
         }
 

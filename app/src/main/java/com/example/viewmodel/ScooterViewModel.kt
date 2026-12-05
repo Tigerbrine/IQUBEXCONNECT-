@@ -56,10 +56,13 @@ class ScooterViewModel(application: Application) : AndroidViewModel(application)
     )
 
     val connectionState = bleManager.connectionState
+    val connectionStatusDetail = bleManager.connectionStatusDetail
     val connectedDeviceName = bleManager.connectedDeviceName
     val scannedDevices = bleManager.scannedDevices
     val discoveredServices = bleManager.discoveredServices
     val telemetry = bleManager.telemetry
+    val deviceInfo = bleManager.deviceInfo
+    val syncStatus = bleManager.syncStatus
     val transferProgress = bleManager.transferProgress
     val packetLogs = bleManager.packetLogs
     val bluetoothError = bleManager.bluetoothError
@@ -92,6 +95,7 @@ class ScooterViewModel(application: Application) : AndroidViewModel(application)
                 ClusterRelayHub.enabledPackages = userSettings.enabledRelayPackages
                 ClusterRelayHub.quickReplyMessage = userSettings.quickReplyMessage
                 ClusterRelayHub.autoQuickReplyEnabled = userSettings.autoQuickReplyOnReject
+                bleManager.desiredWelcomeName = userSettings.welcomeName
                 bleManager.rebindProtocolCharacteristics(userSettings.protocolProfile)
 
                 if (userSettings.savedWallpaperPath.isNotBlank() && _wallpaperByteSize.value == null) {
@@ -140,6 +144,14 @@ class ScooterViewModel(application: Application) : AndroidViewModel(application)
 
     // --- BLE Actions ---
 
+    fun loadBondedDevices() {
+        bleManager.loadBondedDevices()
+    }
+
+    fun clearBluetoothError() {
+        bleManager.clearError()
+    }
+
     fun startBleScan() {
         refreshPermissionsAndRelays()
         bleManager.startScan()
@@ -153,14 +165,15 @@ class ScooterViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             prefsRepo.savePairedScooter(address, name)
         }
-        if (bleManager.hasBlePermissions()) {
-            runCatching { ScooterConnectionService.start(appContext) }
-        }
+        // Always use direct connect (autoConnect = false) for manual tap so Android connects immediately
         bleManager.connect(
             address = address,
             displayName = name,
-            autoConnect = settings.value.autoConnectEnabled
+            autoConnect = false
         )
+        if (bleManager.hasBlePermissions()) {
+            runCatching { ScooterConnectionService.start(appContext) }
+        }
     }
 
     fun disconnectScooter() {
@@ -178,7 +191,12 @@ class ScooterViewModel(application: Application) : AndroidViewModel(application)
 
     fun syncTimeNow() {
         bleManager.syncTimeAndDate()
-        _snackbarMessages.tryEmit("Time & Date sync packet queued")
+        _snackbarMessages.tryEmit("Time & Date synced to scooter")
+    }
+
+    fun syncAllNow() {
+        bleManager.requestFullSyncNow()
+        _snackbarMessages.tryEmit("Syncing scooter info & user edits…")
     }
 
     // --- GPS Actions ---
@@ -321,7 +339,12 @@ class ScooterViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             prefsRepo.saveWelcomeName(trimmed)
             bleManager.sendWelcomeName(trimmed)
-            _snackbarMessages.tryEmit("Welcome Name \"$trimmed\" saved & sent to cluster")
+            val msg = if (connectionState.value == com.example.model.BleConnectionState.CONNECTED) {
+                "Welcome Name \"$trimmed\" synced to scooter!"
+            } else {
+                "Welcome Name \"$trimmed\" saved — will auto-sync when connected"
+            }
+            _snackbarMessages.tryEmit(msg)
         }
     }
 
@@ -331,7 +354,13 @@ class ScooterViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             prefsRepo.saveProtocolProfile(profile)
             bleManager.rebindProtocolCharacteristics(profile)
-            _snackbarMessages.tryEmit("BLE hex protocol profile updated")
+            bleManager.sendTpmsThresholds(profile.frontMinPsi, profile.rearMinPsi)
+            val msg = if (connectionState.value == com.example.model.BleConnectionState.CONNECTED) {
+                "Settings & TPMS thresholds synced to scooter!"
+            } else {
+                "Settings saved — TPMS thresholds queued for next BLE connect"
+            }
+            _snackbarMessages.tryEmit(msg)
         }
     }
 

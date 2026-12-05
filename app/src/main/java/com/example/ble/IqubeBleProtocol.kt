@@ -19,11 +19,19 @@ import java.util.UUID
 object IqubeBleProtocol {
 
     // Standard Bluetooth SIG UUIDs
+    val GENERIC_ACCESS_SERVICE_UUID: UUID = UUID.fromString("00001800-0000-1000-8000-00805f9b34fb")
+    val DEVICE_NAME_CHAR_UUID: UUID = UUID.fromString("00002a00-0000-1000-8000-00805f9b34fb")
     val BATTERY_SERVICE_UUID: UUID = UUID.fromString("0000180f-0000-1000-8000-00805f9b34fb")
     val BATTERY_LEVEL_CHAR_UUID: UUID = UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb")
     val CURRENT_TIME_SERVICE_UUID: UUID = UUID.fromString("00001805-0000-1000-8000-00805f9b34fb")
     val CURRENT_TIME_CHAR_UUID: UUID = UUID.fromString("00002a2b-0000-1000-8000-00805f9b34fb")
     val DEVICE_INFO_SERVICE_UUID: UUID = UUID.fromString("0000180a-0000-1000-8000-00805f9b34fb")
+    val MODEL_NUMBER_CHAR_UUID: UUID = UUID.fromString("00002a24-0000-1000-8000-00805f9b34fb")
+    val SERIAL_NUMBER_CHAR_UUID: UUID = UUID.fromString("00002a25-0000-1000-8000-00805f9b34fb")
+    val FIRMWARE_REV_CHAR_UUID: UUID = UUID.fromString("00002a26-0000-1000-8000-00805f9b34fb")
+    val HARDWARE_REV_CHAR_UUID: UUID = UUID.fromString("00002a27-0000-1000-8000-00805f9b34fb")
+    val SOFTWARE_REV_CHAR_UUID: UUID = UUID.fromString("00002a28-0000-1000-8000-00805f9b34fb")
+    val MANUFACTURER_NAME_CHAR_UUID: UUID = UUID.fromString("00002a29-0000-1000-8000-00805f9b34fb")
     val ALERT_NOTIFICATION_SERVICE_UUID: UUID =
         UUID.fromString("00001811-0000-1000-8000-00805f9b34fb")
     val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
@@ -42,6 +50,21 @@ object IqubeBleProtocol {
     fun bytesToHexString(bytes: ByteArray): String =
         bytes.joinToString(" ") { "%02X".format(it) }
 
+    fun bytesToPrintableUtf8(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+        val trimmed = bytes.dropLastWhile { it == 0.toByte() }.toByteArray()
+        if (trimmed.isEmpty()) return ""
+        val printableCount = trimmed.count { b ->
+            val v = b.toInt() and 0xFF
+            v in 0x20..0x7E
+        }
+        return if (printableCount * 100 / trimmed.size >= 80) {
+            String(trimmed, Charsets.UTF_8).trim()
+        } else {
+            ""
+        }
+    }
+
     fun shortUuid(uuid: UUID): String {
         val full = uuid.toString().uppercase()
         return if (full.endsWith("-0000-1000-8000-00805F9B34FB") && full.startsWith("0000")) {
@@ -56,9 +79,22 @@ object IqubeBleProtocol {
         CURRENT_TIME_SERVICE_UUID -> "Current Time Service (0x1805)"
         DEVICE_INFO_SERVICE_UUID -> "Device Information (0x180A)"
         ALERT_NOTIFICATION_SERVICE_UUID -> "Alert Notification (0x1811)"
-        UUID.fromString("00001800-0000-1000-8000-00805f9b34fb") -> "Generic Access (0x1800)"
+        GENERIC_ACCESS_SERVICE_UUID -> "Generic Access (0x1800)"
         UUID.fromString("00001801-0000-1000-8000-00805f9b34fb") -> "Generic Attribute (0x1801)"
         else -> "Scooter Custom (${shortUuid(uuid)})"
+    }
+
+    fun characteristicDisplayName(uuid: UUID): String = when (uuid) {
+        DEVICE_NAME_CHAR_UUID -> "Device Name"
+        BATTERY_LEVEL_CHAR_UUID -> "Battery Level"
+        CURRENT_TIME_CHAR_UUID -> "Current Time"
+        MANUFACTURER_NAME_CHAR_UUID -> "Manufacturer"
+        MODEL_NUMBER_CHAR_UUID -> "Model Number"
+        SERIAL_NUMBER_CHAR_UUID -> "Serial Number"
+        FIRMWARE_REV_CHAR_UUID -> "Firmware Version"
+        HARDWARE_REV_CHAR_UUID -> "Hardware Version"
+        SOFTWARE_REV_CHAR_UUID -> "Software Version"
+        else -> "Char ${shortUuid(uuid)}"
     }
 
     private fun xorChecksum(bytes: ByteArray): Byte {
@@ -211,6 +247,22 @@ object IqubeBleProtocol {
             .takeIf { it.isNotEmpty() } ?: byteArrayOf(0xAA.toByte(), 0x31)
         val nameBytes = name.trim().take(20).toByteArray(Charsets.UTF_8)
         return buildFramedPacket(customHeader, nameBytes)
+    }
+
+    /** Encodes user-edited TPMS min-pressure thresholds to sync to the scooter cluster. */
+    fun encodeTpmsThresholds(frontMinPsi: Float, rearMinPsi: Float): ByteArray {
+        val header = byteArrayOf(0xAA.toByte(), 0x33)
+        val payload = byteArrayOf(
+            frontMinPsi.toInt().coerceIn(15, 60).toByte(),
+            rearMinPsi.toInt().coerceIn(15, 65).toByte()
+        )
+        return buildFramedPacket(header, payload)
+    }
+
+    /** Requests a fresh full telemetry snapshot (battery, charging, TPMS, speed) on connect. */
+    fun encodeTelemetryPollRequest(): ByteArray {
+        val header = byteArrayOf(0xAA.toByte(), 0x01)
+        return buildFramedPacket(header, byteArrayOf(0xFF.toByte()))
     }
 
     fun encodeImageStartFrame(

@@ -50,6 +50,7 @@ import com.example.model.GattServiceInfo
 import com.example.model.HexPacketLog
 import com.example.model.PacketDirection
 import com.example.model.ProtocolProfile
+import com.example.model.ScooterDeviceInfo
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.ElectricCyan
 import com.example.ui.theme.EvEmerald
@@ -62,8 +63,10 @@ import java.util.Locale
 fun ProtocolLabScreen(
     connectionState: BleConnectionState,
     discoveredServices: List<GattServiceInfo>,
+    deviceInfo: ScooterDeviceInfo,
     protocolProfile: ProtocolProfile,
     packetLogs: List<HexPacketLog>,
+    onSyncAllNow: () -> Unit,
     onSaveProtocolProfile: (ProtocolProfile) -> Unit,
     onSendRawHex: (String) -> Unit,
     onClearLogs: () -> Unit
@@ -116,6 +119,86 @@ fun ProtocolLabScreen(
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+                    }
+                }
+            }
+
+            // 0. Auto-Collected Scooter Characteristics & Device Data
+            item {
+                Surface(
+                    shape = RoundedCornerShape(22.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(18.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Collected Scooter Data (${deviceInfo.characteristicSnapshots.size})",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            OutlinedButton(
+                                onClick = onSyncAllNow,
+                                enabled = connectionState == BleConnectionState.CONNECTED,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text("Re-Sync", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        if (deviceInfo.characteristicSnapshots.isEmpty()) {
+                            Text(
+                                text = "Connect to your scooter — every readable characteristic (Model, Firmware, Battery, custom bytes) is automatically collected here.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                deviceInfo.characteristicSnapshots.forEach { snap ->
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(modifier = Modifier.padding(10.dp)) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Text(
+                                                    text = snap.label,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = ElectricCyan
+                                                )
+                                                Text(
+                                                    text = snap.shortUuid,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontFamily = MonoTelemetryFontFamily,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            if (snap.utf8Value.isNotBlank()) {
+                                                Text(
+                                                    text = "Text: ${snap.utf8Value}",
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = EvEmerald
+                                                )
+                                            }
+                                            Text(
+                                                text = "Hex: ${snap.hexValue}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontFamily = MonoTelemetryFontFamily,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

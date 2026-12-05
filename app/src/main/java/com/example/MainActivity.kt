@@ -137,10 +137,13 @@ fun IQubeXConnectApp(
 
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+    val connectionStatusDetail by viewModel.connectionStatusDetail.collectAsStateWithLifecycle()
     val connectedDeviceName by viewModel.connectedDeviceName.collectAsStateWithLifecycle()
     val scannedDevices by viewModel.scannedDevices.collectAsStateWithLifecycle()
     val discoveredServices by viewModel.discoveredServices.collectAsStateWithLifecycle()
     val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
+    val deviceInfo by viewModel.deviceInfo.collectAsStateWithLifecycle()
+    val syncStatus by viewModel.syncStatus.collectAsStateWithLifecycle()
     val transferProgress by viewModel.transferProgress.collectAsStateWithLifecycle()
     val packetLogs by viewModel.packetLogs.collectAsStateWithLifecycle()
     val bluetoothError by viewModel.bluetoothError.collectAsStateWithLifecycle()
@@ -308,24 +311,31 @@ fun IQubeXConnectApp(
                         composable(NavRoutes.ROUTE_COCKPIT) {
                             DashboardScreen(
                                 connectionState = connectionState,
+                                connectionStatusDetail = connectionStatusDetail,
+                                bluetoothError = bluetoothError,
                                 connectedDeviceName = connectedDeviceName,
                                 pairedDeviceName = settings.pairedScooterName,
                                 autoConnectEnabled = settings.autoConnectEnabled,
                                 welcomeName = settings.welcomeName,
                                 telemetry = telemetry,
+                                deviceInfo = deviceInfo,
+                                syncStatus = syncStatus,
                                 gpsSpeed = gpsSpeed,
                                 navigationState = navigationState,
                                 protocolProfile = settings.protocolProfile,
                                 hasLocationPermission = permissions.hasLocationPermission,
                                 onOpenScanSheet = {
                                     viewModel.refreshPermissionsAndRelays()
+                                    viewModel.loadBondedDevices()
                                     showBleScanSheet = true
                                     if (permissions.hasBlePermissions && permissions.isBluetoothEnabled) {
                                         viewModel.startBleScan()
                                     }
                                 },
                                 onDisconnect = { viewModel.disconnectScooter() },
+                                onDismissError = { viewModel.clearBluetoothError() },
                                 onToggleAutoConnect = { viewModel.setAutoConnect(it) },
+                                onSyncAllNow = { viewModel.syncAllNow() },
                                 onSyncTimeNow = { viewModel.syncTimeNow() },
                                 onRequestLocationAndStartGps = {
                                     if (permissions.hasLocationPermission) {
@@ -402,8 +412,10 @@ fun IQubeXConnectApp(
                             ProtocolLabScreen(
                                 connectionState = connectionState,
                                 discoveredServices = discoveredServices,
+                                deviceInfo = deviceInfo,
                                 protocolProfile = settings.protocolProfile,
                                 packetLogs = packetLogs,
+                                onSyncAllNow = { viewModel.syncAllNow() },
                                 onSaveProtocolProfile = { viewModel.saveProtocolProfile(it) },
                                 onSendRawHex = { viewModel.sendRawHexPacket(it) },
                                 onClearLogs = { viewModel.clearHexLogs() }

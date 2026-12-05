@@ -77,7 +77,9 @@ import com.example.model.BleConnectionState
 import com.example.model.GpsSpeedState
 import com.example.model.NavigationState
 import com.example.model.ProtocolProfile
+import com.example.model.ScooterDeviceInfo
 import com.example.model.ScooterTelemetry
+import com.example.model.SyncStatusState
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.ElectricCyan
@@ -93,18 +95,24 @@ import kotlin.math.sin
 @Composable
 fun DashboardScreen(
     connectionState: BleConnectionState,
+    connectionStatusDetail: String,
+    bluetoothError: String?,
     connectedDeviceName: String?,
     pairedDeviceName: String,
     autoConnectEnabled: Boolean,
     welcomeName: String,
     telemetry: ScooterTelemetry,
+    deviceInfo: ScooterDeviceInfo,
+    syncStatus: SyncStatusState,
     gpsSpeed: GpsSpeedState,
     navigationState: NavigationState,
     protocolProfile: ProtocolProfile,
     hasLocationPermission: Boolean,
     onOpenScanSheet: () -> Unit,
     onDisconnect: () -> Unit,
+    onDismissError: () -> Unit,
     onToggleAutoConnect: (Boolean) -> Unit,
+    onSyncAllNow: () -> Unit,
     onSyncTimeNow: () -> Unit,
     onRequestLocationAndStartGps: () -> Unit,
     onResetPeakSpeed: () -> Unit,
@@ -125,6 +133,7 @@ fun DashboardScreen(
             item {
                 HeroScooterCard(
                     connectionState = connectionState,
+                    connectionStatusDetail = connectionStatusDetail,
                     scooterName = connectedDeviceName ?: pairedDeviceName.ifBlank { "TVS iQube" },
                     welcomeName = welcomeName,
                     rssiDbm = telemetry.rssiDbm,
@@ -132,6 +141,67 @@ fun DashboardScreen(
                     onConnectClick = onOpenScanSheet,
                     onDisconnectClick = onDisconnect,
                     onToggleAutoConnect = onToggleAutoConnect
+                )
+            }
+
+            // 1b. Actionable BLE Connection Error Banner (if connection failed / timed out)
+            if (!bluetoothError.isNullOrBlank()) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        border = BorderStroke(1.dp, CrimsonAlert.copy(alpha = 0.6f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ble_error_banner")
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WarningAmber,
+                                    contentDescription = "BLE Error",
+                                    tint = CrimsonAlert
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Bluetooth Connection Issue",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = bluetoothError,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilledTonalButton(
+                                    onClick = onOpenScanSheet,
+                                    modifier = Modifier.testTag("ble_error_retry_button")
+                                ) {
+                                    Text("Retry Connect")
+                                }
+                                FilledTonalButton(
+                                    onClick = onDismissError
+                                ) {
+                                    Text("Dismiss")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 1c. Auto-Sync & Collected Scooter Info Card
+            item {
+                ScooterSyncInfoCard(
+                    connectionState = connectionState,
+                    deviceInfo = deviceInfo,
+                    syncStatus = syncStatus,
+                    onSyncAllNow = onSyncAllNow,
+                    onInspectAllInfo = onOpenBleLab
                 )
             }
 
@@ -227,6 +297,7 @@ fun DashboardScreen(
 @Composable
 private fun HeroScooterCard(
     connectionState: BleConnectionState,
+    connectionStatusDetail: String,
     scooterName: String,
     welcomeName: String,
     rssiDbm: Int?,
@@ -236,6 +307,7 @@ private fun HeroScooterCard(
     onToggleAutoConnect: (Boolean) -> Unit
 ) {
     val isConnected = connectionState == BleConnectionState.CONNECTED
+    val isConnecting = connectionState == BleConnectionState.CONNECTING
     val statusColor = when (connectionState) {
         BleConnectionState.CONNECTED -> EvEmerald
         BleConnectionState.CONNECTING, BleConnectionState.SCANNING -> ElectricCyan
@@ -345,24 +417,27 @@ private fun HeroScooterCard(
                         )
                         Text(
                             text = if (isConnected) {
-                                "BLE Link Active${rssiDbm?.let { " • $it dBm" } ?: ""}"
+                                "$connectionStatusDetail${rssiDbm?.let { " • $it dBm" } ?: ""}"
                             } else {
-                                "Tap Connect to pair via BLE"
+                                connectionStatusDetail
                             },
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = MonoTelemetryFontFamily,
-                            color = Color(0xFFB8C7DC)
+                            color = Color(0xFFB8C7DC),
+                            maxLines = 1
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         Button(
-                            onClick = { if (isConnected) onDisconnectClick() else onConnectClick() },
+                            onClick = {
+                                if (isConnected || isConnecting) onDisconnectClick() else onConnectClick()
+                            },
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (isConnected) {
+                                containerColor = if (isConnected || isConnecting) {
                                     MaterialTheme.colorScheme.surfaceVariant
                                 } else {
                                     ElectricCyan
                                 },
-                                contentColor = if (isConnected) {
+                                contentColor = if (isConnected || isConnecting) {
                                     MaterialTheme.colorScheme.onSurface
                                 } else {
                                     ObsidianVoid
@@ -384,10 +459,10 @@ private fun HeroScooterCard(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = if (isConnected) {
-                                    stringResource(R.string.ble_disconnect_action)
-                                } else {
-                                    stringResource(R.string.ble_connect_action)
+                                text = when {
+                                    isConnected -> stringResource(R.string.ble_disconnect_action)
+                                    isConnecting -> "Cancel Linking"
+                                    else -> stringResource(R.string.ble_connect_action)
                                 },
                                 style = MaterialTheme.typography.labelLarge
                             )
@@ -1067,6 +1142,160 @@ private fun TimeSyncQuickCard(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(if (isConnected) "Sync" else "Frame")
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScooterSyncInfoCard(
+    connectionState: BleConnectionState,
+    deviceInfo: ScooterDeviceInfo,
+    syncStatus: SyncStatusState,
+    onSyncAllNow: () -> Unit,
+    onInspectAllInfo: () -> Unit
+) {
+    val isConnected = connectionState == BleConnectionState.CONNECTED
+    val timeFmt = SimpleDateFormat("hh:mm:ss a", Locale.getDefault())
+    val infoPairs = buildList {
+        deviceInfo.deviceName?.let { add("Scooter" to it) }
+        deviceInfo.manufacturer?.let { add("Maker" to it) }
+        deviceInfo.modelNumber?.let { add("Model" to it) }
+        deviceInfo.firmwareVersion?.let { add("Firmware" to it) }
+        deviceInfo.hardwareVersion?.let { add("Hardware" to it) }
+        deviceInfo.serialNumber?.let { add("Serial" to it) }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            1.dp,
+            when {
+                syncStatus.isSyncing -> ElectricCyan.copy(alpha = 0.65f)
+                syncStatus.pendingEditsCount > 0 -> AmberWarning.copy(alpha = 0.6f)
+                isConnected -> EvEmerald.copy(alpha = 0.45f)
+                else -> MaterialTheme.colorScheme.outline
+            }
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("scooter_sync_info_card")
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Live Two-Way Sync & Scooter Info",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Text(
+                        text = when {
+                            syncStatus.isSyncing -> syncStatus.syncStepMessage
+                            syncStatus.pendingEditsCount > 0 ->
+                                "${syncStatus.pendingEditsCount} edited item(s) waiting for BLE connect"
+                            syncStatus.lastFullSyncMs != null ->
+                                "${syncStatus.syncStepMessage} • ${timeFmt.format(Date(syncStatus.lastFullSyncMs))}"
+                            else -> "Auto-collects scooter info & pushes your edits on connect"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (syncStatus.pendingEditsCount > 0) {
+                            AmberWarning
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+                FilledTonalButton(
+                    onClick = onSyncAllNow,
+                    enabled = isConnected && !syncStatus.isSyncing,
+                    modifier = Modifier.testTag("sync_all_now_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Sync,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(if (syncStatus.isSyncing) "Syncing" else "Sync All")
+                }
+            }
+
+            if (syncStatus.isSyncing) {
+                Spacer(modifier = Modifier.height(10.dp))
+                LinearProgressIndicator(
+                    color = ElectricCyan,
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(50))
+                )
+            }
+
+            if (!syncStatus.lastSyncedEditNote.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = syncStatus.lastSyncedEditNote,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (syncStatus.pendingEditsCount > 0) AmberWarning else EvEmerald
+                )
+            }
+
+            if (infoPairs.isNotEmpty() || deviceInfo.characteristicSnapshots.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        infoPairs.forEach { (label, value) ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = value,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = MonoTelemetryFontFamily,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Collected BLE Fields",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "${deviceInfo.characteristicSnapshots.size} fields • View in BLE Lab →",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ElectricCyan,
+                                modifier = Modifier.clickable(onClick = onInspectAllInfo)
+                            )
+                        }
+                    }
+                }
             }
         }
     }

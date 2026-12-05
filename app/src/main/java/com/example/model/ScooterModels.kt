@@ -11,7 +11,8 @@ data class ScannedScooterDevice(
     val name: String,
     val address: String,
     val rssi: Int,
-    val isLikelyIqube: Boolean
+    val isLikelyIqube: Boolean,
+    val isBonded: Boolean = false
 )
 
 data class GattCharacteristicInfo(
@@ -44,6 +45,34 @@ data class ScooterTelemetry(
     val negotiatedMtu: Int = 23,
     val lastTimeSyncedMs: Long? = null,
     val lastPacketReceivedMs: Long? = null
+)
+
+data class CollectedCharSnapshot(
+    val uuid: String,
+    val shortUuid: String,
+    val label: String,
+    val hexValue: String,
+    val utf8Value: String,
+    val updatedAtMs: Long
+)
+
+data class ScooterDeviceInfo(
+    val deviceName: String? = null,
+    val manufacturer: String? = null,
+    val modelNumber: String? = null,
+    val serialNumber: String? = null,
+    val firmwareVersion: String? = null,
+    val hardwareVersion: String? = null,
+    val softwareVersion: String? = null,
+    val characteristicSnapshots: List<CollectedCharSnapshot> = emptyList()
+)
+
+data class SyncStatusState(
+    val isSyncing: Boolean = false,
+    val syncStepMessage: String = "Idle",
+    val lastFullSyncMs: Long? = null,
+    val pendingEditsCount: Int = 0,
+    val lastSyncedEditNote: String? = null
 )
 
 data class GpsSpeedState(

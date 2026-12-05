@@ -139,6 +139,7 @@ class ScooterConnectionService : Service() {
                 bleManager.rebindProtocolCharacteristics(settings.protocolProfile)
 
                 if (settings.autoConnectEnabled &&
+                    !bleManager.userRequestedDisconnect &&
                     settings.pairedScooterAddress.isNotBlank() &&
                     bleManager.connectionState.value == BleConnectionState.DISCONNECTED &&
                     bleManager.hasBlePermissions() &&
