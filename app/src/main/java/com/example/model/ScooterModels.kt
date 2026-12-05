@@ -12,7 +12,140 @@ data class ScannedScooterDevice(
     val address: String,
     val rssi: Int,
     val isLikelyIqube: Boolean,
-    val isBonded: Boolean = false
+    val isBonded: Boolean = false,
+    val deviceBadge: String = ""
+)
+
+enum class PowertrainType(val label: String) {
+    ELECTRIC("Electric (EV)"),
+    PETROL("Petrol (ICE)"),
+    GENERIC_DEVICE("Bluetooth Device")
+}
+
+enum class VehicleCategory(
+    val key: String,
+    val displayTitle: String,
+    val brand: String,
+    val powertrain: PowertrainType,
+    val isTvs: Boolean,
+    val isVehicle: Boolean,
+    val defaultSpec: String,
+    val tankCapacityLitres: Float? = null
+) {
+    TVS_IQUBE_EV(
+        key = "tvs_iqube_ev",
+        displayTitle = "TVS iQube Electric",
+        brand = "TVS Motor",
+        powertrain = PowertrainType.ELECTRIC,
+        isTvs = true,
+        isVehicle = true,
+        defaultSpec = "3.4 kWh Li-Ion • SmartXonnect TFT"
+    ),
+    TVS_JUPITER_PETROL(
+        key = "tvs_jupiter_petrol",
+        displayTitle = "TVS Jupiter SmartXonnect",
+        brand = "TVS Motor",
+        powertrain = PowertrainType.PETROL,
+        isTvs = true,
+        isVehicle = true,
+        defaultSpec = "113cc Petrol • 5.1 L Tank • SmartXonnect",
+        tankCapacityLitres = 5.1f
+    ),
+    TVS_NTORQ_PETROL(
+        key = "tvs_ntorq_petrol",
+        displayTitle = "TVS NTorq 125 Race XP",
+        brand = "TVS Motor",
+        powertrain = PowertrainType.PETROL,
+        isTvs = true,
+        isVehicle = true,
+        defaultSpec = "124.8cc Petrol • 5.8 L Tank • SmartXonnect",
+        tankCapacityLitres = 5.8f
+    ),
+    TVS_APACHE_MOTORCYCLE(
+        key = "tvs_apache_motorcycle",
+        displayTitle = "TVS Apache / Raider",
+        brand = "TVS Motor",
+        powertrain = PowertrainType.PETROL,
+        isTvs = true,
+        isVehicle = true,
+        defaultSpec = "Petrol Motorcycle • 12.0 L Tank • SmartXonnect",
+        tankCapacityLitres = 12.0f
+    ),
+    OTHER_EV_SCOOTER(
+        key = "other_ev_scooter",
+        displayTitle = "Electric Scooter (EV)",
+        brand = "Multi-Brand EV",
+        powertrain = PowertrainType.ELECTRIC,
+        isTvs = false,
+        isVehicle = true,
+        defaultSpec = "Electric Two-Wheeler • BLE Cluster"
+    ),
+    OTHER_PETROL_SCOOTER(
+        key = "other_petrol_scooter",
+        displayTitle = "Petrol Scooter",
+        brand = "Multi-Brand Scooter",
+        powertrain = PowertrainType.PETROL,
+        isTvs = false,
+        isVehicle = true,
+        defaultSpec = "Petrol Scooter • 5.3 L Tank • BLE Cluster",
+        tankCapacityLitres = 5.3f
+    ),
+    OTHER_MOTORCYCLE(
+        key = "other_motorcycle",
+        displayTitle = "Petrol Motorcycle",
+        brand = "Multi-Brand Bike",
+        powertrain = PowertrainType.PETROL,
+        isTvs = false,
+        isVehicle = true,
+        defaultSpec = "Petrol Motorcycle • 13.0 L Tank • BLE Cluster",
+        tankCapacityLitres = 13.0f
+    ),
+    CAR_VEHICLE(
+        key = "car_vehicle",
+        displayTitle = "Car / OBD-II Vehicle",
+        brand = "Automotive BLE",
+        powertrain = PowertrainType.PETROL,
+        isTvs = false,
+        isVehicle = true,
+        defaultSpec = "4-Wheeler • 40.0 L Tank • OBD / BLE Head Unit",
+        tankCapacityLitres = 40.0f
+    ),
+    GENERIC_BLE_DEVICE(
+        key = "generic_ble_device",
+        displayTitle = "Bluetooth Device",
+        brand = "Non-Vehicle Peripheral",
+        powertrain = PowertrainType.GENERIC_DEVICE,
+        isTvs = false,
+        isVehicle = false,
+        defaultSpec = "Standard BLE GATT Device"
+    );
+
+    companion object {
+        fun fromKey(key: String?): VehicleCategory? =
+            entries.firstOrNull { it.key == key }
+    }
+}
+
+data class VehicleColorOption(
+    val name: String,
+    val hexColor: Long
+)
+
+data class DetectedVehicleProfile(
+    val category: VehicleCategory,
+    val displayTitle: String,
+    val brand: String,
+    val powertrain: PowertrainType,
+    val isVerifiedTvs: Boolean,
+    val isVerifiedVehicle: Boolean,
+    val verificationLabel: String,
+    val verificationDetail: String,
+    val tankOrBatterySpec: String,
+    val tankCapacityLitres: Float?,
+    val availableColors: List<VehicleColorOption>,
+    val selectedColorName: String,
+    val selectedColorHex: Long,
+    val isManualOverride: Boolean = false
 )
 
 data class GattCharacteristicInfo(
@@ -38,6 +171,10 @@ data class ScooterTelemetry(
     val isCharging: Boolean? = null,
     val estimatedRangeKm: Int? = null,
     val chargeMode: String? = null,
+    val fuelPercent: Int? = null,
+    val fuelRangeKm: Int? = null,
+    val isReserveFuel: Boolean? = null,
+    val odometerKm: Float? = null,
     val clusterSpeedKmh: Float? = null,
     val frontTpmsPsi: Float? = null,
     val rearTpmsPsi: Float? = null,
@@ -212,6 +349,10 @@ data class ProtocolProfile(
     val batteryByteOffset: Int = 2,
     val chargingFlagOffset: Int = 3,
     val rangeByteOffset: Int = 4,
+    val fuelHeaderHex: String = "BB 43",
+    val fuelPercentByteOffset: Int = 2,
+    val fuelRangeByteOffset: Int = 3,
+    val fuelReserveFlagOffset: Int = 4,
     val joystickRejectHex: String = "BB 50 01",
     val joystickPlayPauseHex: String = "BB 51 01",
     val joystickNextHex: String = "BB 51 02",

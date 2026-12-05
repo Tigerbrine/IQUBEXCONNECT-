@@ -39,6 +39,7 @@ import com.example.model.ScannedScooterDevice
 import com.example.model.ScooterDeviceInfo
 import com.example.model.ScooterTelemetry
 import com.example.model.SyncStatusState
+import com.example.model.VehicleClassifier
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -77,7 +78,6 @@ class ScooterBleManager(private val appContext: Context) {
         private const val MAX_LOG_ENTRIES = 120
         private const val MAX_CONNECT_RETRIES = 2
         private const val CONNECT_TIMEOUT_MS = 15_000L
-        private val IQUBE_NAME_KEYWORDS = listOf("iqube", "tvs", "smartx", "scooter", "cluster")
 
         @Volatile
         private var instance: ScooterBleManager? = null
@@ -254,16 +254,17 @@ class ScooterBleManager(private val appContext: Context) {
             val addr = dev.address ?: return@mapNotNull null
             cachedDevices[addr] = dev
             val name = dev.name ?: "Paired Device"
-            val likely = IQUBE_NAME_KEYWORDS.any { name.contains(it, ignoreCase = true) }
-            // Include BLE, Dual-mode, Unknown-type, or any iQube/TVS-named paired device
-            val isBleCapable = dev.type != BluetoothDevice.DEVICE_TYPE_CLASSIC || likely
+            val (isVehicle, badge) = VehicleClassifier.classifyScanBadge(name)
+            // Include BLE, Dual-mode, Unknown-type, or any vehicle-named paired device
+            val isBleCapable = dev.type != BluetoothDevice.DEVICE_TYPE_CLASSIC || isVehicle
             if (!isBleCapable) return@mapNotNull null
             ScannedScooterDevice(
                 name = name,
                 address = addr,
                 rssi = -50,
-                isLikelyIqube = likely,
-                isBonded = true
+                isLikelyIqube = isVehicle,
+                isBonded = true,
+                deviceBadge = badge
             )
         }
 
@@ -399,10 +400,16 @@ class ScooterBleManager(private val appContext: Context) {
             return
         }
 
+        val previousAddress = _connectedDeviceAddress.value
+        if (previousAddress != null && !previousAddress.equals(address, ignoreCase = true)) {
+            _deviceInfo.value = ScooterDeviceInfo()
+            _telemetry.value = ScooterTelemetry()
+        }
+
         _bluetoothError.value = null
         _connectionState.value = BleConnectionState.CONNECTING
         _connectedDeviceAddress.value = address
-        val resolvedName = displayName?.takeIf { it.isNotBlank() } ?: device.name ?: "TVS iQube"
+        val resolvedName = displayName?.takeIf { it.isNotBlank() } ?: device.name ?: "Bluetooth Device"
         _connectedDeviceName.value = resolvedName
         servicesDiscoveryStarted.set(false)
 
@@ -1209,6 +1216,8 @@ class ScooterBleManager(private val appContext: Context) {
                 "Battery: ${decoded.percent}%"
             is IqubeBleProtocol.DecodedNotification.ChargingStatus ->
                 "Charge=${if (decoded.isCharging) "ON" else "OFF"} Batt=${decoded.batteryPercent ?: "--"}%"
+            is IqubeBleProtocol.DecodedNotification.FuelStatus ->
+                "Fuel=${decoded.fuelPercent ?: "--"}% Range=${decoded.fuelRangeKm ?: "--"}km${if (decoded.isReserve) " (RESERVE)" else ""}"
             is IqubeBleProtocol.DecodedNotification.TpmsReading ->
                 "TPMS F:${decoded.frontPsi} PSI / R:${decoded.rearPsi} PSI"
             is IqubeBleProtocol.DecodedNotification.ClusterSpeed ->
@@ -1231,6 +1240,16 @@ class ScooterBleManager(private val appContext: Context) {
                         isCharging = decoded.isCharging,
                         estimatedRangeKm = decoded.estimatedRangeKm ?: it.estimatedRangeKm,
                         chargeMode = if (decoded.isCharging) "AC Charger Connected" else "Standby",
+                        lastPacketReceivedMs = now
+                    )
+                }
+            }
+            is IqubeBleProtocol.DecodedNotification.FuelStatus -> {
+                _telemetry.update {
+                    it.copy(
+                        fuelPercent = decoded.fuelPercent ?: it.fuelPercent,
+                        fuelRangeKm = decoded.fuelRangeKm ?: it.fuelRangeKm,
+                        isReserveFuel = decoded.isReserve,
                         lastPacketReceivedMs = now
                     )
                 }
@@ -1292,7 +1311,7 @@ class ScooterBleManager(private val appContext: Context) {
             val address = device.address ?: return
             cachedDevices[address] = device
             val name = result.scanRecord?.deviceName ?: device.name ?: "BLE Device"
-            val likely = IQUBE_NAME_KEYWORDS.any { name.contains(it, ignoreCase = true) }
+            val (isVehicle, badge) = VehicleClassifier.classifyScanBadge(name)
             val bonded = device.bondState == BluetoothDevice.BOND_BONDED
 
             _scannedDevices.update { current ->
@@ -1300,8 +1319,9 @@ class ScooterBleManager(private val appContext: Context) {
                     name = name,
                     address = address,
                     rssi = result.rssi,
-                    isLikelyIqube = likely,
-                    isBonded = bonded
+                    isLikelyIqube = isVehicle,
+                    isBonded = bonded,
+                    deviceBadge = badge
                 )
                 updated.sortedWith(
                     compareByDescending<ScannedScooterDevice> { it.isLikelyIqube }

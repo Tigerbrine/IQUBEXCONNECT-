@@ -111,8 +111,8 @@ class ScooterConnectionService : Service() {
 
     private fun startAsForeground() {
         val notification = buildStatusNotification(
-            title = "iQubeXConnect Active",
-            content = "Monitoring BLE scooter link & live ride telemetry"
+            title = "Xconnect Active",
+            content = "Monitoring BLE vehicle link & live ride telemetry"
         )
         val hasLocationPerm = gpsTracker.hasLocationPermission()
         val hasBlePerm = bleManager.hasBlePermissions()
@@ -147,7 +147,7 @@ class ScooterConnectionService : Service() {
                 ) {
                     bleManager.connect(
                         address = settings.pairedScooterAddress,
-                        displayName = settings.pairedScooterName.ifBlank { "TVS iQube" },
+                        displayName = settings.pairedScooterName.ifBlank { "Xconnect Vehicle" },
                         autoConnect = true
                     )
                 }
@@ -163,18 +163,24 @@ class ScooterConnectionService : Service() {
                 Triple(state, name, telemetry)
             }.collect { (state, name, telemetry) ->
                 val title = when (state) {
-                    BleConnectionState.CONNECTED -> "${name ?: "TVS iQube"} Connected"
-                    BleConnectionState.CONNECTING -> "Connecting to ${name ?: "iQube"}…"
-                    BleConnectionState.SCANNING -> "Scanning for TVS iQube…"
-                    BleConnectionState.DISCONNECTED -> "iQubeXConnect Standby"
+                    BleConnectionState.CONNECTED -> "${name ?: "Vehicle"} Connected"
+                    BleConnectionState.CONNECTING -> "Connecting to ${name ?: "Device"}…"
+                    BleConnectionState.SCANNING -> "Scanning nearby BLE devices…"
+                    BleConnectionState.DISCONNECTED -> "Xconnect Standby"
                 }
-                val battStr = telemetry.batteryPercent?.let { "$it%" } ?: "--%"
-                val chargeStr = when (telemetry.isCharging) {
-                    true -> "Charging ON"
-                    false -> "Not Charging"
-                    null -> "Awaiting BLE"
+                val contentText = if (telemetry.fuelPercent != null) {
+                    val rangePart = telemetry.fuelRangeKm?.let { " • Est. $it km" } ?: ""
+                    "Petrol ${telemetry.fuelPercent}%$rangePart"
+                } else {
+                    val battStr = telemetry.batteryPercent?.let { "$it%" } ?: "--%"
+                    val chargeStr = when (telemetry.isCharging) {
+                        true -> "Charging ON"
+                        false -> "Not Charging"
+                        null -> "Awaiting BLE"
+                    }
+                    "Battery $battStr • $chargeStr"
                 }
-                updateStatusNotification(title, "Battery $battStr • $chargeStr")
+                updateStatusNotification(title, contentText)
 
                 // Trigger low TPMS alert if either tyre drops below threshold
                 val profile = bleManager.activeProfile

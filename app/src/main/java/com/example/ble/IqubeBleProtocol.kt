@@ -338,6 +338,11 @@ object IqubeBleProtocol {
             val isCharging: Boolean,
             val estimatedRangeKm: Int?
         ) : DecodedNotification
+        data class FuelStatus(
+            val fuelPercent: Int?,
+            val fuelRangeKm: Int?,
+            val isReserve: Boolean
+        ) : DecodedNotification
         data class TpmsReading(val frontPsi: Float, val rearPsi: Float) : DecodedNotification
         data class ClusterSpeed(val speedKmh: Float) : DecodedNotification
         data class JoystickEvent(val command: JoystickCommand) : DecodedNotification
@@ -400,7 +405,7 @@ object IqubeBleProtocol {
             return DecodedNotification.ClusterSpeed(speedKmh = speed)
         }
 
-        // Check Charging & Battery Status packet
+        // Check Charging & Battery Status packet (EV)
         val chargePrefix = hexStringToBytes(profile.chargingHeaderHex)
         if (data.startsWithPrefix(chargePrefix) && data.size > profile.chargingFlagOffset) {
             val battery = if (data.size > profile.batteryByteOffset) {
@@ -414,6 +419,26 @@ object IqubeBleProtocol {
                 batteryPercent = battery,
                 isCharging = isCharging,
                 estimatedRangeKm = range
+            )
+        }
+
+        // Check Petrol / Fuel Status packet (Jupiter, NTorq, Apache, Other Petrol Vehicles)
+        val fuelPrefix = hexStringToBytes(profile.fuelHeaderHex)
+        if (data.startsWithPrefix(fuelPrefix) && data.size > profile.fuelPercentByteOffset) {
+            val fuelPct = (data[profile.fuelPercentByteOffset].toInt() and 0xFF).coerceIn(0, 100)
+            val fuelRangeKm = if (data.size > profile.fuelRangeByteOffset) {
+                // Support both 1-byte (0..255km) and 2-byte little-endian range if packet is longer
+                data[profile.fuelRangeByteOffset].toInt() and 0xFF
+            } else null
+            val isReserve = if (data.size > profile.fuelReserveFlagOffset) {
+                (data[profile.fuelReserveFlagOffset].toInt() and 0xFF) != 0
+            } else {
+                fuelPct <= 15
+            }
+            return DecodedNotification.FuelStatus(
+                fuelPercent = fuelPct,
+                fuelRangeKm = fuelRangeKm,
+                isReserve = isReserve
             )
         }
 

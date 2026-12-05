@@ -21,13 +21,17 @@ private val Context.scooterDataStore: DataStore<Preferences> by preferencesDataS
 )
 
 data class ScooterUserSettings(
+    val onboardingCompleted: Boolean = false,
+    val darkThemeEnabled: Boolean = true,
     val pairedScooterAddress: String = "",
     val pairedScooterName: String = "",
+    val vehicleCategoryOverride: String = "",
+    val vehicleColorName: String = "",
     val autoConnectEnabled: Boolean = true,
     val welcomeName: String = "Rider",
     val savedWallpaperPath: String = "",
     val savedWelcomePhotoPath: String = "",
-    val quickReplyMessage: String = "Riding my iQube right now, will call you back shortly.",
+    val quickReplyMessage: String = "Riding right now, will call you back shortly.",
     val autoQuickReplyOnReject: Boolean = true,
     val enabledRelayPackages: Set<String> = RelayAppCatalog.defaultEnabledPackages,
     val protocolProfile: ProtocolProfile = ProtocolProfile()
@@ -36,8 +40,12 @@ data class ScooterUserSettings(
 class ScooterPreferencesRepository(private val context: Context) {
 
     private object Keys {
+        val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
+        val DARK_THEME_ENABLED = booleanPreferencesKey("dark_theme_enabled")
         val PAIRED_ADDRESS = stringPreferencesKey("paired_address")
         val PAIRED_NAME = stringPreferencesKey("paired_name")
+        val VEHICLE_CATEGORY_OVERRIDE = stringPreferencesKey("vehicle_category_override")
+        val VEHICLE_COLOR_NAME = stringPreferencesKey("vehicle_color_name")
         val AUTO_CONNECT = booleanPreferencesKey("auto_connect")
         val WELCOME_NAME = stringPreferencesKey("welcome_name")
         val WALLPAPER_PATH = stringPreferencesKey("wallpaper_path")
@@ -63,6 +71,10 @@ class ScooterPreferencesRepository(private val context: Context) {
         val BATTERY_OFFSET = intPreferencesKey("battery_offset")
         val CHARGING_FLAG_OFFSET = intPreferencesKey("charging_flag_offset")
         val RANGE_OFFSET = intPreferencesKey("range_offset")
+        val FUEL_HEADER = stringPreferencesKey("fuel_header")
+        val FUEL_PERCENT_OFFSET = intPreferencesKey("fuel_percent_offset")
+        val FUEL_RANGE_OFFSET = intPreferencesKey("fuel_range_offset")
+        val FUEL_RESERVE_OFFSET = intPreferencesKey("fuel_reserve_offset")
         val JOYSTICK_REJECT_HEX = stringPreferencesKey("joystick_reject_hex")
         val JOYSTICK_PLAY_PAUSE_HEX = stringPreferencesKey("joystick_play_pause_hex")
         val JOYSTICK_NEXT_HEX = stringPreferencesKey("joystick_next_hex")
@@ -75,14 +87,18 @@ class ScooterPreferencesRepository(private val context: Context) {
     val settingsFlow: Flow<ScooterUserSettings> = context.scooterDataStore.data.map { prefs ->
         val defaults = ProtocolProfile()
         ScooterUserSettings(
+            onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
+            darkThemeEnabled = prefs[Keys.DARK_THEME_ENABLED] ?: true,
             pairedScooterAddress = prefs[Keys.PAIRED_ADDRESS] ?: "",
             pairedScooterName = prefs[Keys.PAIRED_NAME] ?: "",
+            vehicleCategoryOverride = prefs[Keys.VEHICLE_CATEGORY_OVERRIDE] ?: "",
+            vehicleColorName = prefs[Keys.VEHICLE_COLOR_NAME] ?: "",
             autoConnectEnabled = prefs[Keys.AUTO_CONNECT] ?: true,
             welcomeName = prefs[Keys.WELCOME_NAME] ?: "Rider",
             savedWallpaperPath = prefs[Keys.WALLPAPER_PATH] ?: "",
             savedWelcomePhotoPath = prefs[Keys.WELCOME_PHOTO_PATH] ?: "",
             quickReplyMessage = prefs[Keys.QUICK_REPLY_MSG]
-                ?: "Riding my iQube right now, will call you back shortly.",
+                ?: "Riding right now, will call you back shortly.",
             autoQuickReplyOnReject = prefs[Keys.AUTO_QUICK_REPLY] ?: true,
             enabledRelayPackages = prefs[Keys.ENABLED_PACKAGES]
                 ?: RelayAppCatalog.defaultEnabledPackages,
@@ -109,6 +125,13 @@ class ScooterPreferencesRepository(private val context: Context) {
                 chargingFlagOffset = prefs[Keys.CHARGING_FLAG_OFFSET]
                     ?: defaults.chargingFlagOffset,
                 rangeByteOffset = prefs[Keys.RANGE_OFFSET] ?: defaults.rangeByteOffset,
+                fuelHeaderHex = prefs[Keys.FUEL_HEADER] ?: defaults.fuelHeaderHex,
+                fuelPercentByteOffset = prefs[Keys.FUEL_PERCENT_OFFSET]
+                    ?: defaults.fuelPercentByteOffset,
+                fuelRangeByteOffset = prefs[Keys.FUEL_RANGE_OFFSET]
+                    ?: defaults.fuelRangeByteOffset,
+                fuelReserveFlagOffset = prefs[Keys.FUEL_RESERVE_OFFSET]
+                    ?: defaults.fuelReserveFlagOffset,
                 joystickRejectHex = prefs[Keys.JOYSTICK_REJECT_HEX] ?: defaults.joystickRejectHex,
                 joystickPlayPauseHex = prefs[Keys.JOYSTICK_PLAY_PAUSE_HEX]
                     ?: defaults.joystickPlayPauseHex,
@@ -121,10 +144,40 @@ class ScooterPreferencesRepository(private val context: Context) {
         )
     }
 
+    suspend fun setOnboardingCompleted(completed: Boolean) {
+        context.scooterDataStore.edit { prefs ->
+            prefs[Keys.ONBOARDING_COMPLETED] = completed
+        }
+    }
+
+    suspend fun setDarkThemeEnabled(enabled: Boolean) {
+        context.scooterDataStore.edit { prefs ->
+            prefs[Keys.DARK_THEME_ENABLED] = enabled
+        }
+    }
+
+    suspend fun saveVehicleCategoryOverride(categoryKey: String) {
+        context.scooterDataStore.edit { prefs ->
+            prefs[Keys.VEHICLE_CATEGORY_OVERRIDE] = categoryKey
+        }
+    }
+
+    suspend fun saveVehicleColorName(colorName: String) {
+        context.scooterDataStore.edit { prefs ->
+            prefs[Keys.VEHICLE_COLOR_NAME] = colorName
+        }
+    }
+
     suspend fun savePairedScooter(address: String, name: String) {
         context.scooterDataStore.edit { prefs ->
+            val oldAddr = prefs[Keys.PAIRED_ADDRESS] ?: ""
             prefs[Keys.PAIRED_ADDRESS] = address
             prefs[Keys.PAIRED_NAME] = name
+            // Reset manual vehicle category override when switching to a different Bluetooth device
+            if (oldAddr.isNotBlank() && !oldAddr.equals(address, ignoreCase = true)) {
+                prefs[Keys.VEHICLE_CATEGORY_OVERRIDE] = ""
+                prefs[Keys.VEHICLE_COLOR_NAME] = ""
+            }
         }
     }
 
@@ -178,6 +231,10 @@ class ScooterPreferencesRepository(private val context: Context) {
             prefs[Keys.BATTERY_OFFSET] = profile.batteryByteOffset.coerceIn(0, 64)
             prefs[Keys.CHARGING_FLAG_OFFSET] = profile.chargingFlagOffset.coerceIn(0, 64)
             prefs[Keys.RANGE_OFFSET] = profile.rangeByteOffset.coerceIn(0, 64)
+            prefs[Keys.FUEL_HEADER] = profile.fuelHeaderHex.trim().uppercase()
+            prefs[Keys.FUEL_PERCENT_OFFSET] = profile.fuelPercentByteOffset.coerceIn(0, 64)
+            prefs[Keys.FUEL_RANGE_OFFSET] = profile.fuelRangeByteOffset.coerceIn(0, 64)
+            prefs[Keys.FUEL_RESERVE_OFFSET] = profile.fuelReserveFlagOffset.coerceIn(0, 64)
             prefs[Keys.JOYSTICK_REJECT_HEX] = profile.joystickRejectHex.trim().uppercase()
             prefs[Keys.JOYSTICK_PLAY_PAUSE_HEX] = profile.joystickPlayPauseHex.trim().uppercase()
             prefs[Keys.JOYSTICK_NEXT_HEX] = profile.joystickNextHex.trim().uppercase()

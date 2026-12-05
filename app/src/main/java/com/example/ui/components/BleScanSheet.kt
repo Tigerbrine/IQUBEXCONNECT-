@@ -85,7 +85,7 @@ fun BleScanSheet(
                         style = MaterialTheme.typography.titleLarge
                     )
                     Text(
-                        text = "Turn on scooter ignition & keep phone within 3m",
+                        text = "Turn on vehicle ignition or Bluetooth device within 3m",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -113,7 +113,7 @@ fun BleScanSheet(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "Grant Bluetooth & Location permissions to discover your iQube.",
+                            text = "Grant Bluetooth & Location permissions to discover your vehicle or BLE device.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onTertiaryContainer,
                             modifier = Modifier.weight(1f)
@@ -169,7 +169,7 @@ fun BleScanSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable {
-                            onConnectDevice(pairedAddress, pairedName.ifBlank { "TVS iQube" })
+                            onConnectDevice(pairedAddress, pairedName.ifBlank { "Paired Vehicle" })
                             onDismiss()
                         }
                         .testTag("reconnect_paired_scooter")
@@ -180,14 +180,14 @@ fun BleScanSheet(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.ElectricScooter,
-                            contentDescription = "Paired scooter",
+                            contentDescription = "Paired vehicle",
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(28.dp)
                         )
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Last Paired: ${pairedName.ifBlank { "TVS iQube" }}",
+                                text = "Last Paired: ${pairedName.ifBlank { "Paired Device" }}",
                                 style = MaterialTheme.typography.titleSmall
                             )
                             Text(
@@ -260,9 +260,9 @@ fun BleScanSheet(
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
                             text = if (connectionState == BleConnectionState.SCANNING) {
-                                "Listening for BLE advertisements…"
+                                "Listening for nearby TVS, vehicles & BLE devices…"
                             } else {
-                                "Tap 'Scan Nearby BLE' to find your TVS iQube"
+                                "Tap 'Scan Nearby BLE' to find your TVS, bike, car, or BLE device"
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -320,16 +320,24 @@ fun BleScanSheet(
                                             style = MaterialTheme.typography.titleSmall,
                                             fontWeight = FontWeight.SemiBold
                                         )
-                                        if (device.isLikelyIqube) {
+                                        if (device.deviceBadge.isNotBlank()) {
                                             Spacer(modifier = Modifier.width(6.dp))
                                             Surface(
-                                                color = MaterialTheme.colorScheme.primary,
+                                                color = if (device.isLikelyIqube) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                                },
                                                 shape = RoundedCornerShape(6.dp)
                                             ) {
                                                 Text(
-                                                    text = "iQUBE",
+                                                    text = device.deviceBadge,
                                                     style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onPrimary,
+                                                    color = if (device.isLikelyIqube) {
+                                                        MaterialTheme.colorScheme.onPrimary
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                                    },
                                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                                 )
                                             }

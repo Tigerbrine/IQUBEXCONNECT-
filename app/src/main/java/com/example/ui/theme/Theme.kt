@@ -63,7 +63,12 @@ private val DaylightLightColorScheme = lightColorScheme(
     onSurface = DeepSlateText,
     surfaceVariant = DaylightSurfaceVar,
     onSurfaceVariant = Color(0xFF4B5B73),
-    outline = Color(0xFFC5D0E0)
+    surfaceContainerLowest = Color(0xFFFFFFFF),
+    surfaceContainerLow = Color(0xFFF6F9FC),
+    surfaceContainer = Color(0xFFEEF3F9),
+    surfaceContainerHigh = Color(0xFFE3EBF5),
+    outline = Color(0xFFB6C4D8),
+    outlineVariant = Color(0xFFD4DFEE)
 )
 
 val CockpitShapes = Shapes(

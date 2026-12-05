@@ -52,8 +52,6 @@ import com.example.model.PacketDirection
 import com.example.model.ProtocolProfile
 import com.example.model.ScooterDeviceInfo
 import com.example.ui.theme.AmberWarning
-import com.example.ui.theme.ElectricCyan
-import com.example.ui.theme.EvEmerald
 import com.example.ui.theme.MonoTelemetryFontFamily
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -95,7 +93,7 @@ fun ProtocolLabScreen(
                 Surface(
                     shape = RoundedCornerShape(20.dp),
                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
-                    border = BorderStroke(1.dp, ElectricCyan.copy(alpha = 0.45f)),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
@@ -105,7 +103,7 @@ fun ProtocolLabScreen(
                         Icon(
                             imageVector = Icons.Rounded.Memory,
                             contentDescription = null,
-                            tint = ElectricCyan,
+                            tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(26.dp)
                         )
                         Spacer(modifier = Modifier.width(12.dp))
@@ -173,7 +171,7 @@ fun ProtocolLabScreen(
                                                 Text(
                                                     text = snap.label,
                                                     style = MaterialTheme.typography.titleSmall,
-                                                    color = ElectricCyan
+                                                    color = MaterialTheme.colorScheme.primary
                                                 )
                                                 Text(
                                                     text = snap.shortUuid,
@@ -186,7 +184,7 @@ fun ProtocolLabScreen(
                                                 Text(
                                                     text = "Text: ${snap.utf8Value}",
                                                     style = MaterialTheme.typography.bodyMedium,
-                                                    color = EvEmerald
+                                                    color = MaterialTheme.colorScheme.secondary
                                                 )
                                             }
                                             Text(
@@ -226,7 +224,7 @@ fun ProtocolLabScreen(
                                 text = connectionState.name,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (connectionState == BleConnectionState.CONNECTED) {
-                                    EvEmerald
+                                    MaterialTheme.colorScheme.secondary
                                 } else {
                                     MaterialTheme.colorScheme.onSurfaceVariant
                                 }
@@ -236,7 +234,7 @@ fun ProtocolLabScreen(
 
                         if (discoveredServices.isEmpty()) {
                             Text(
-                                text = "Connect to your iQube from Cockpit tab to inspect all GATT services & bind write/notify characteristics with one tap.",
+                                text = "Connect to your vehicle or BLE device from Cockpit tab to inspect all GATT services & bind write/notify characteristics with one tap.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -252,7 +250,7 @@ fun ProtocolLabScreen(
                                             Text(
                                                 text = service.displayName,
                                                 style = MaterialTheme.typography.titleSmall,
-                                                color = ElectricCyan
+                                                color = MaterialTheme.colorScheme.primary
                                             )
                                             Text(
                                                 text = service.uuid,
@@ -344,7 +342,7 @@ fun ProtocolLabScreen(
                             Icon(
                                 imageVector = Icons.Rounded.Code,
                                 contentDescription = null,
-                                tint = ElectricCyan,
+                                tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(20.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
@@ -443,10 +441,44 @@ fun ProtocolLabScreen(
                         }
 
                         HexField(
-                            label = "Charging Status Header Hex",
+                            label = "Charging Status Header Hex (EV)",
                             value = draft.chargingHeaderHex,
                             onChange = { draft = draft.copy(chargingHeaderHex = it) }
                         )
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                        HexField(
+                            label = "Petrol / Fuel Header Hex (Jupiter / Bikes)",
+                            value = draft.fuelHeaderHex,
+                            onChange = { draft = draft.copy(fuelHeaderHex = it) }
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            HexField(
+                                label = "Fuel % Byte#",
+                                value = draft.fuelPercentByteOffset.toString(),
+                                onChange = {
+                                    it.toIntOrNull()?.let { v -> draft = draft.copy(fuelPercentByteOffset = v) }
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                            HexField(
+                                label = "Range Byte#",
+                                value = draft.fuelRangeByteOffset.toString(),
+                                onChange = {
+                                    it.toIntOrNull()?.let { v -> draft = draft.copy(fuelRangeByteOffset = v) }
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                            HexField(
+                                label = "Reserve Byte#",
+                                value = draft.fuelReserveFlagOffset.toString(),
+                                onChange = {
+                                    it.toIntOrNull()?.let { v -> draft = draft.copy(fuelReserveFlagOffset = v) }
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
 
                         HexField(
                             label = "Joystick Call Reject Hex",
@@ -473,7 +505,7 @@ fun ProtocolLabScreen(
                             Text(
                                 text = "Protocol mapping saved & applied to BLE engine.",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = EvEmerald
+                                color = MaterialTheme.colorScheme.secondary
                             )
                         }
                     }
@@ -498,7 +530,7 @@ fun ProtocolLabScreen(
                                 Icon(
                                     imageVector = Icons.Rounded.Terminal,
                                     contentDescription = null,
-                                    tint = EvEmerald,
+                                    tint = MaterialTheme.colorScheme.secondary,
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
@@ -566,8 +598,8 @@ fun ProtocolLabScreen(
                                 ) {
                                     packetLogs.take(25).forEach { entry ->
                                         val dirColor = when (entry.direction) {
-                                            PacketDirection.TX -> ElectricCyan
-                                            PacketDirection.RX -> EvEmerald
+                                            PacketDirection.TX -> MaterialTheme.colorScheme.primary
+                                            PacketDirection.RX -> MaterialTheme.colorScheme.secondary
                                             PacketDirection.INFO -> AmberWarning
                                         }
                                         Column {

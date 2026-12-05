@@ -1,6 +1,6 @@
 {
-  "name": "iQubeXConnect",
-  "description": "Bluetooth Low Energy companion app for TVS iQube electric scooters with live GPS speed, charging telemetry, TPMS alerts, calls & notifications relay, turn-by-turn navigation, cluster wallpaper & welcome customization, and BLE hex packet inspector.",
+  "name": "Xconnect",
+  "description": "Made by Tigerbrine Studio — Multi-vehicle Bluetooth Low Energy companion app for TVS iQube, Jupiter, Apache, and other EV/petrol vehicles and BLE devices with live speed, EV charging or petrol fuel telemetry, TPMS, calls & alerts relay, navigation, and BLE hex lab.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

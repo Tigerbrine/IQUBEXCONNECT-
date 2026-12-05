@@ -14,7 +14,10 @@ import com.example.data.ScooterPreferencesRepository
 import com.example.data.ScooterUserSettings
 import com.example.model.ClusterImageTarget
 import com.example.model.ClusterResolutionPreset
+import com.example.model.DetectedVehicleProfile
 import com.example.model.ProtocolProfile
+import com.example.model.VehicleCategory
+import com.example.model.VehicleClassifier
 import com.example.relay.CallStateMonitor
 import com.example.relay.ClusterRelayHub
 import com.example.relay.GpsSpeedTracker
@@ -28,6 +31,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
@@ -58,6 +62,7 @@ class ScooterViewModel(application: Application) : AndroidViewModel(application)
     val connectionState = bleManager.connectionState
     val connectionStatusDetail = bleManager.connectionStatusDetail
     val connectedDeviceName = bleManager.connectedDeviceName
+    val connectedDeviceAddress = bleManager.connectedDeviceAddress
     val scannedDevices = bleManager.scannedDevices
     val discoveredServices = bleManager.discoveredServices
     val telemetry = bleManager.telemetry
@@ -67,11 +72,41 @@ class ScooterViewModel(application: Application) : AndroidViewModel(application)
     val packetLogs = bleManager.packetLogs
     val bluetoothError = bleManager.bluetoothError
 
+    val detectedVehicle: StateFlow<DetectedVehicleProfile> = combine(
+        connectionState,
+        connectedDeviceName,
+        deviceInfo,
+        settings
+    ) { state, connName, info, userSettings ->
+        VehicleClassifier.classify(
+            connectionState = state,
+            connectedDeviceName = connName,
+            pairedDeviceName = userSettings.pairedScooterName,
+            deviceInfo = info,
+            manualCategoryOverrideKey = userSettings.vehicleCategoryOverride,
+            selectedColorName = userSettings.vehicleColorName
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = VehicleClassifier.classify(
+            connectionState = com.example.model.BleConnectionState.DISCONNECTED,
+            connectedDeviceName = null,
+            pairedDeviceName = null,
+            deviceInfo = com.example.model.ScooterDeviceInfo(),
+            manualCategoryOverrideKey = "",
+            selectedColorName = ""
+        )
+    )
+
     val gpsSpeed = ClusterRelayHub.gpsSpeedState
     val callState = ClusterRelayHub.callState
     val recentAlerts = ClusterRelayHub.recentAlerts
     val navigationState = ClusterRelayHub.navigationState
     val mediaState = ClusterRelayHub.mediaState
+
+    private val _settingsLoaded = MutableStateFlow(false)
+    val settingsLoaded: StateFlow<Boolean> = _settingsLoaded.asStateFlow()
 
     private val _permissions = MutableStateFlow(PermissionStatusSnapshot())
     val permissions: StateFlow<PermissionStatusSnapshot> = _permissions.asStateFlow()
@@ -92,6 +127,7 @@ class ScooterViewModel(application: Application) : AndroidViewModel(application)
         refreshPermissionsAndRelays()
         viewModelScope.launch {
             prefsRepo.settingsFlow.collect { userSettings ->
+                _settingsLoaded.value = true
                 ClusterRelayHub.enabledPackages = userSettings.enabledRelayPackages
                 ClusterRelayHub.quickReplyMessage = userSettings.quickReplyMessage
                 ClusterRelayHub.autoQuickReplyEnabled = userSettings.autoQuickReplyOnReject
@@ -180,18 +216,50 @@ class ScooterViewModel(application: Application) : AndroidViewModel(application)
         bleManager.disconnect()
     }
 
+    // --- Theme, Onboarding & Multi-Vehicle Profile Actions ---
+
+    fun setDarkThemeEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            prefsRepo.setDarkThemeEnabled(enabled)
+        }
+    }
+
+    fun completeOnboarding() {
+        viewModelScope.launch {
+            prefsRepo.setOnboardingCompleted(true)
+        }
+    }
+
+    fun setVehicleCategoryOverride(category: VehicleCategory?) {
+        viewModelScope.launch {
+            prefsRepo.saveVehicleCategoryOverride(category?.key ?: "")
+            prefsRepo.saveVehicleColorName("")
+            _snackbarMessages.tryEmit(
+                if (category != null) "Vehicle profile set to ${category.displayTitle}"
+                else "Auto-detect enabled for connected Bluetooth device"
+            )
+        }
+    }
+
+    fun setVehicleColor(colorName: String) {
+        viewModelScope.launch {
+            prefsRepo.saveVehicleColorName(colorName)
+            _snackbarMessages.tryEmit("Vehicle color updated to $colorName")
+        }
+    }
+
     fun setAutoConnect(enabled: Boolean) {
         viewModelScope.launch {
             prefsRepo.setAutoConnect(enabled)
             _snackbarMessages.tryEmit(
-                if (enabled) "Auto-connect enabled for paired iQube" else "Auto-connect paused"
+                if (enabled) "Auto-connect enabled for paired vehicle" else "Auto-connect paused"
             )
         }
     }
 
     fun syncTimeNow() {
         bleManager.syncTimeAndDate()
-        _snackbarMessages.tryEmit("Time & Date synced to scooter")
+        _snackbarMessages.tryEmit("Time & Date synced to vehicle")
     }
 
     fun syncAllNow() {

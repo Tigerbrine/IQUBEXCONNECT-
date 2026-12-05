@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -45,6 +46,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -63,8 +66,11 @@ import androidx.navigation.compose.rememberNavController
 import com.example.ui.components.BleScanSheet
 import com.example.ui.screens.ClusterStudioScreen
 import com.example.ui.screens.DashboardScreen
+import com.example.ui.screens.LaunchStep
+import com.example.ui.screens.OnboardingWizardScreen
 import com.example.ui.screens.ProtocolLabScreen
 import com.example.ui.screens.RelayScreen
+import com.example.ui.screens.TigerbrineSplashScreen
 import com.example.ui.theme.MyApplicationTheme
 import com.example.viewmodel.ScooterViewModel
 
@@ -119,26 +125,161 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            MyApplicationTheme(darkTheme = true) {
-                IQubeXConnectApp()
+            XconnectRootApp(
+                onSyncSystemBars = { isDark ->
+                    val transparent = Color.Transparent.toArgb()
+                    enableEdgeToEdge(
+                        statusBarStyle = if (isDark) {
+                            SystemBarStyle.dark(transparent)
+                        } else {
+                            SystemBarStyle.light(transparent, transparent)
+                        },
+                        navigationBarStyle = if (isDark) {
+                            SystemBarStyle.dark(transparent)
+                        } else {
+                            SystemBarStyle.light(transparent, transparent)
+                        }
+                    )
+                }
+            )
+        }
+    }
+}
+
+@Composable
+fun XconnectRootApp(
+    onSyncSystemBars: (Boolean) -> Unit,
+    viewModel: ScooterViewModel = viewModel()
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val settingsLoaded by viewModel.settingsLoaded.collectAsStateWithLifecycle()
+    val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+    val scannedDevices by viewModel.scannedDevices.collectAsStateWithLifecycle()
+    val bluetoothError by viewModel.bluetoothError.collectAsStateWithLifecycle()
+    val permissions by viewModel.permissions.collectAsStateWithLifecycle()
+
+    var launchStep by remember { mutableStateOf<LaunchStep?>(LaunchStep.SPLASH) }
+
+    // Keep system bars legible for Light & Dark modes (and always dark on Splash)
+    val effectiveDarkBars = launchStep == LaunchStep.SPLASH || settings.darkThemeEnabled
+    LaunchedEffect(effectiveDarkBars) {
+        onSyncSystemBars(effectiveDarkBars)
+    }
+
+    // Refresh permissions whenever returning from Android Settings (e.g. Notification Access)
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshPermissionsAndRelays()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val allPermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        viewModel.refreshPermissionsAndRelays()
+    }
+
+    fun requestAllRuntimePermissions() {
+        val perms = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_SCAN)
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            add(Manifest.permission.ACCESS_FINE_LOCATION)
+            add(Manifest.permission.ACCESS_COARSE_LOCATION)
+            add(Manifest.permission.READ_PHONE_STATE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                add(Manifest.permission.ANSWER_PHONE_CALLS)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }.distinct().toTypedArray()
+        allPermissionsLauncher.launch(perms)
+    }
+
+    MyApplicationTheme(darkTheme = settings.darkThemeEnabled) {
+        when (val step = launchStep) {
+            LaunchStep.SPLASH -> {
+                TigerbrineSplashScreen(
+                    onSplashComplete = {
+                        if (launchStep == LaunchStep.SPLASH) {
+                            launchStep = if (settingsLoaded && settings.onboardingCompleted) {
+                                null
+                            } else {
+                                LaunchStep.THEME_CHOICE
+                            }
+                        }
+                    }
+                )
+            }
+
+            LaunchStep.THEME_CHOICE,
+            LaunchStep.PERMISSIONS,
+            LaunchStep.CONNECT_VEHICLE -> {
+                OnboardingWizardScreen(
+                    currentStep = step,
+                    darkThemeEnabled = settings.darkThemeEnabled,
+                    permissions = permissions,
+                    connectionState = connectionState,
+                    scannedDevices = scannedDevices,
+                    bluetoothError = bluetoothError,
+                    onSelectTheme = { viewModel.setDarkThemeEnabled(it) },
+                    onContinueFromTheme = { launchStep = LaunchStep.PERMISSIONS },
+                    onRequestAllPermissions = { requestAllRuntimePermissions() },
+                    onOpenNotificationAccess = {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                            )
+                        }
+                    },
+                    onContinueFromPermissions = {
+                        viewModel.refreshPermissionsAndRelays()
+                        viewModel.loadBondedDevices()
+                        launchStep = LaunchStep.CONNECT_VEHICLE
+                    },
+                    onStartScan = { viewModel.startBleScan() },
+                    onStopScan = { viewModel.stopBleScan() },
+                    onConnectDeviceAndFinish = { address, name ->
+                        viewModel.connectScooter(address, name)
+                        viewModel.completeOnboarding()
+                        launchStep = null
+                    },
+                    onFinishOnboarding = {
+                        viewModel.completeOnboarding()
+                        launchStep = null
+                    }
+                )
+            }
+
+            null -> {
+                XconnectMainScaffold(viewModel = viewModel)
             }
         }
     }
 }
 
 @Composable
-fun IQubeXConnectApp(
-    viewModel: ScooterViewModel = viewModel()
+private fun XconnectMainScaffold(
+    viewModel: ScooterViewModel
 ) {
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
 
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
     val connectionStatusDetail by viewModel.connectionStatusDetail.collectAsStateWithLifecycle()
-    val connectedDeviceName by viewModel.connectedDeviceName.collectAsStateWithLifecycle()
+    val connectedDeviceAddress by viewModel.connectedDeviceAddress.collectAsStateWithLifecycle()
+    val detectedVehicle by viewModel.detectedVehicle.collectAsStateWithLifecycle()
     val scannedDevices by viewModel.scannedDevices.collectAsStateWithLifecycle()
     val discoveredServices by viewModel.discoveredServices.collectAsStateWithLifecycle()
     val telemetry by viewModel.telemetry.collectAsStateWithLifecycle()
@@ -157,17 +298,6 @@ fun IQubeXConnectApp(
     val welcomePhotoByteSize by viewModel.welcomePhotoByteSize.collectAsStateWithLifecycle()
 
     var showBleScanSheet by remember { mutableStateOf(false) }
-
-    // Refresh permissions & notification access whenever returning from Android Settings
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                viewModel.refreshPermissionsAndRelays()
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
 
     LaunchedEffect(Unit) {
         viewModel.snackbarMessages.collect { message ->
@@ -310,11 +440,13 @@ fun IQubeXConnectApp(
                     ) {
                         composable(NavRoutes.ROUTE_COCKPIT) {
                             DashboardScreen(
+                                darkThemeEnabled = settings.darkThemeEnabled,
                                 connectionState = connectionState,
                                 connectionStatusDetail = connectionStatusDetail,
                                 bluetoothError = bluetoothError,
-                                connectedDeviceName = connectedDeviceName,
-                                pairedDeviceName = settings.pairedScooterName,
+                                connectedDeviceAddress = connectedDeviceAddress,
+                                vehicleProfile = detectedVehicle,
+                                discoveredServices = discoveredServices,
                                 autoConnectEnabled = settings.autoConnectEnabled,
                                 welcomeName = settings.welcomeName,
                                 telemetry = telemetry,
@@ -324,6 +456,9 @@ fun IQubeXConnectApp(
                                 navigationState = navigationState,
                                 protocolProfile = settings.protocolProfile,
                                 hasLocationPermission = permissions.hasLocationPermission,
+                                onToggleTheme = { viewModel.setDarkThemeEnabled(it) },
+                                onSelectVehicleColor = { viewModel.setVehicleColor(it) },
+                                onSelectVehicleCategory = { viewModel.setVehicleCategoryOverride(it) },
                                 onOpenScanSheet = {
                                     viewModel.refreshPermissionsAndRelays()
                                     viewModel.loadBondedDevices()
