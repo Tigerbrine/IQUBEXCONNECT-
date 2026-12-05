@@ -455,10 +455,12 @@ private fun XconnectMainScaffold(
                                 gpsSpeed = gpsSpeed,
                                 navigationState = navigationState,
                                 protocolProfile = settings.protocolProfile,
+                                configuredFullRangeKm = settings.configuredFullRangeKm,
                                 hasLocationPermission = permissions.hasLocationPermission,
                                 onToggleTheme = { viewModel.setDarkThemeEnabled(it) },
                                 onSelectVehicleColor = { viewModel.setVehicleColor(it) },
                                 onSelectVehicleCategory = { viewModel.setVehicleCategoryOverride(it) },
+                                onSelectFullRangeKm = { viewModel.setConfiguredFullRangeKm(it) },
                                 onOpenScanSheet = {
                                     viewModel.refreshPermissionsAndRelays()
                                     viewModel.loadBondedDevices()

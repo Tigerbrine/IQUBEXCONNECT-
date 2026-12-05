@@ -102,10 +102,12 @@ fun DashboardScreen(
     gpsSpeed: GpsSpeedState,
     navigationState: NavigationState,
     protocolProfile: ProtocolProfile,
+    configuredFullRangeKm: Int,
     hasLocationPermission: Boolean,
     onToggleTheme: (Boolean) -> Unit,
     onSelectVehicleColor: (String) -> Unit,
     onSelectVehicleCategory: (VehicleCategory?) -> Unit,
+    onSelectFullRangeKm: (Int) -> Unit,
     onOpenScanSheet: () -> Unit,
     onDisconnect: () -> Unit,
     onDismissError: () -> Unit,
@@ -251,7 +253,9 @@ fun DashboardScreen(
                 when (vehicleProfile.powertrain) {
                     PowertrainType.ELECTRIC -> LiveEvChargingCard(
                         connectionState = connectionState,
-                        telemetry = telemetry
+                        telemetry = telemetry,
+                        configuredFullRangeKm = configuredFullRangeKm,
+                        onSelectFullRangeKm = onSelectFullRangeKm
                     )
                     PowertrainType.PETROL -> LivePetrolFuelCard(
                         connectionState = connectionState,
@@ -277,8 +281,10 @@ fun DashboardScreen(
                 ScooterSyncInfoCard(
                     connectionState = connectionState,
                     vehicleProfile = vehicleProfile,
+                    telemetry = telemetry,
                     deviceInfo = deviceInfo,
                     syncStatus = syncStatus,
+                    discoveredServiceCount = discoveredServices.size,
                     onSyncAllNow = onSyncAllNow,
                     onInspectAllInfo = onOpenBleLab
                 )
@@ -856,8 +862,10 @@ private fun TimeSyncQuickCard(
 private fun ScooterSyncInfoCard(
     connectionState: BleConnectionState,
     vehicleProfile: DetectedVehicleProfile,
+    telemetry: ScooterTelemetry,
     deviceInfo: ScooterDeviceInfo,
     syncStatus: SyncStatusState,
+    discoveredServiceCount: Int,
     onSyncAllNow: () -> Unit,
     onInspectAllInfo: () -> Unit
 ) {
@@ -865,12 +873,24 @@ private fun ScooterSyncInfoCard(
     val timeFmt = SimpleDateFormat("hh:mm:ss a", Locale.getDefault())
     val infoPairs = buildList {
         add("Verification" to vehicleProfile.verificationLabel)
+        if (telemetry.isTvsSmartXonnectDetected) {
+            add("TVS Protocol" to "SmartXonnect (5456534D)")
+            add("0x4A Heartbeat" to "#${telemetry.heartbeatCount} (every 2s)")
+        }
+        telemetry.ignitionOn?.let { add("Ignition (0x11)" to if (it) "ON" else "OFF") }
+        telemetry.estimatedRangeExactKm?.let {
+            add("Range (${telemetry.rangeSource ?: "DTE"})" to "${"%.1f".format(it)} km")
+        }
+        telemetry.lastTvsDataIdHex?.let { add("Last TVS Frame" to it) }
         deviceInfo.deviceName?.let { add("BLE Name" to it) }
         deviceInfo.manufacturer?.let { add("Maker" to it) }
         deviceInfo.modelNumber?.let { add("Model" to it) }
         deviceInfo.firmwareVersion?.let { add("Firmware" to it) }
         deviceInfo.hardwareVersion?.let { add("Hardware" to it) }
         deviceInfo.serialNumber?.let { add("Serial" to it) }
+        if (isConnected) {
+            add("GATT / MTU" to "$discoveredServiceCount services • ${telemetry.negotiatedMtu} B")
+        }
     }
 
     val primaryAccent = MaterialTheme.colorScheme.primary
@@ -984,6 +1004,27 @@ private fun ScooterSyncInfoCard(
                                     style = MaterialTheme.typography.labelSmall,
                                     fontFamily = MonoTelemetryFontFamily,
                                     color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                        deviceInfo.characteristicSnapshots.take(3).forEach { snap ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = snap.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    modifier = Modifier.weight(0.45f)
+                                )
+                                Text(
+                                    text = snap.utf8Value.ifBlank { snap.hexValue }.take(28),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = MonoTelemetryFontFamily,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1
                                 )
                             }
                         }

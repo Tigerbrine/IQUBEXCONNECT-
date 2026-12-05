@@ -39,7 +39,9 @@ import androidx.compose.material.icons.rounded.DevicesOther
 import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.LocalGasStation
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -503,7 +505,9 @@ fun VehicleHeroCard(
 @Composable
 fun LiveEvChargingCard(
     connectionState: BleConnectionState,
-    telemetry: ScooterTelemetry
+    telemetry: ScooterTelemetry,
+    configuredFullRangeKm: Int,
+    onSelectFullRangeKm: (Int) -> Unit
 ) {
     val isCharging = telemetry.isCharging == true
     val infiniteTransition = rememberInfiniteTransition(label = "chargePulse")
@@ -520,14 +524,34 @@ fun LiveEvChargingCard(
     val accentColor = when {
         isCharging -> MaterialTheme.colorScheme.secondary
         telemetry.isCharging == false -> MaterialTheme.colorScheme.primary
+        telemetry.batteryPercent != null -> MaterialTheme.colorScheme.primary
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
     val statusText = when {
         isCharging -> stringResource(R.string.charging_on)
         telemetry.isCharging == false -> stringResource(R.string.charging_off)
+        telemetry.isTvsSmartXonnectDetected && telemetry.batteryPercent != null -> "TVS LIVE (0x13)"
+        telemetry.isTvsSmartXonnectDetected -> "TVS LINKED • 0x4A ACTIVE"
         connectionState == BleConnectionState.CONNECTED -> "CONNECTED • AWAITING PACKET"
         else -> stringResource(R.string.charging_awaiting).uppercase()
+    }
+
+    val displayedRangeText = when {
+        telemetry.estimatedRangeExactKm != null -> "${"%.1f".format(telemetry.estimatedRangeExactKm)} km"
+        telemetry.estimatedRangeKm != null -> "${telemetry.estimatedRangeKm} km"
+        telemetry.batteryPercent != null -> {
+            val fallbackKm = (telemetry.batteryPercent * configuredFullRangeKm) / 100f
+            "${"%.1f".format(fallbackKm)} km"
+        }
+        else -> "-- km"
+    }
+
+    val displayedRangeSource = when {
+        !telemetry.rangeSource.isNullOrBlank() -> telemetry.rangeSource
+        telemetry.batteryPercent != null -> "Est. (${configuredFullRangeKm}km pack)"
+        telemetry.isTvsSmartXonnectDetected -> "Awaiting 0x13 DTE frame"
+        else -> "Cluster DTE Range"
     }
 
     Surface(
@@ -583,13 +607,16 @@ fun LiveEvChargingCard(
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            text = telemetry.chargeMode ?: if (connectionState == BleConnectionState.CONNECTED) {
-                                "Listening on EV Battery & Charge GATT"
-                            } else {
-                                "Connect EV for live battery & charger state"
+                            text = telemetry.chargeMode ?: when {
+                                telemetry.isTvsSmartXonnectDetected ->
+                                    "TVS SmartXonnect 0x4A Heartbeat #${telemetry.heartbeatCount}"
+                                connectionState == BleConnectionState.CONNECTED ->
+                                    "Listening on EV Battery & Charge GATT"
+                                else -> "Connect EV for live battery, DTE range & charger state"
                             },
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
                         )
                     }
                 }
@@ -624,7 +651,65 @@ fun LiveEvChargingCard(
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            // Live TVS Ignition + Protocol Status Pills (when connected or decoded)
+            if (telemetry.ignitionOn != null || telemetry.isTvsSmartXonnectDetected) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    telemetry.ignitionOn?.let { ignOn ->
+                        val ignColor = if (ignOn) EvEmerald else AmberWarning
+                        Surface(
+                            shape = RoundedCornerShape(99.dp),
+                            color = ignColor.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, ignColor.copy(alpha = 0.45f)),
+                            modifier = Modifier.testTag("ignition_status_pill")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PowerSettingsNew,
+                                    contentDescription = "Ignition status",
+                                    tint = ignColor,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = if (ignOn) "IGNITION ON (0x11)" else "IGNITION OFF (0x11)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = ignColor
+                                )
+                            }
+                        }
+                    }
+
+                    if (telemetry.isTvsSmartXonnectDetected) {
+                        Surface(
+                            shape = RoundedCornerShape(99.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                            modifier = Modifier.testTag("tvs_protocol_active_pill")
+                        ) {
+                            Text(
+                                text = "SmartXonnect 0x4A • ${telemetry.lastTvsDataIdHex?.let { "Last $it" } ?: "Synced"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = MonoTelemetryFontFamily,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -652,10 +737,20 @@ fun LiveEvChargingCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = telemetry.estimatedRangeKm?.let { "$it km" } ?: "-- km",
+                        text = displayedRangeText,
                         style = MaterialTheme.typography.headlineMedium,
                         fontFamily = MonoTelemetryFontFamily,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.testTag("ev_range_km_text")
+                    )
+                    Text(
+                        text = displayedRangeSource,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (telemetry.rangeSource == "Cluster DTE (0x13)") {
+                            EvEmerald
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                     )
                 }
             }
@@ -672,8 +767,97 @@ fun LiveEvChargingCard(
                     .height(8.dp)
                     .clip(RoundedCornerShape(50))
             )
+
+            // Dynamic Charging ETA row (when battery is rising while plugged in)
+            if (telemetry.minutesTo80Percent != null || telemetry.minutesTo100Percent != null) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Timer,
+                            contentDescription = "Charging ETA",
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        val etaParts = buildList {
+                            telemetry.minutesTo80Percent?.let { add("To 80%: ${formatEtaMinutes(it)}") }
+                            telemetry.minutesTo100Percent?.let { add("To 100%: ${formatEtaMinutes(it)}") }
+                        }
+                        Text(
+                            text = "Charging ETA • ${etaParts.joinToString(" • ")}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = MonoTelemetryFontFamily,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
+                }
+            }
+
+            // Battery Pack Variant Range Calibration Chips (iQube 2.2 / 3.4 / ST 5.1 kWh)
+            Spacer(modifier = Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Pack Range:",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        75 to "75 km",
+                        100 to "100 km",
+                        150 to "150 km"
+                    ).forEach { (km, label) ->
+                        val selected = configuredFullRangeKm == km
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                            ),
+                            modifier = Modifier
+                                .clickable { onSelectFullRangeKm(km) }
+                                .testTag("pack_range_${km}_chip")
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
+}
+
+private fun formatEtaMinutes(totalMinutes: Int): String {
+    val h = totalMinutes / 60
+    val m = totalMinutes % 60
+    return if (h > 0) "${h}h ${m}m" else "${m}m"
 }
 
 @Composable
@@ -826,19 +1010,28 @@ fun LivePetrolFuelCard(
                 }
 
                 Column(horizontalAlignment = Alignment.End) {
+                    val computedPetrolRange = telemetry.fuelRangeKm
+                        ?: telemetry.estimatedRangeKm
+                        ?: estLitres?.let { kotlin.math.round(it * 48f).toInt() }
+                    val petrolRangeNote = when {
+                        telemetry.fuelRangeKm != null -> "Cluster Fuel DTE"
+                        telemetry.estimatedRangeKm != null -> telemetry.rangeSource ?: "Cluster DTE (0x13)"
+                        estLitres != null -> "Est. (~48 km/L)"
+                        else -> "Distance to Empty"
+                    }
                     Text(
                         text = stringResource(R.string.petrol_range_label).uppercase(),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = telemetry.fuelRangeKm?.let { "$it km" } ?: "-- km",
+                        text = computedPetrolRange?.let { "$it km" } ?: "-- km",
                         style = MaterialTheme.typography.headlineMedium,
                         fontFamily = MonoTelemetryFontFamily,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Distance to Empty",
+                        text = petrolRangeNote,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

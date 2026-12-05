@@ -140,8 +140,16 @@ class ScooterBleManager(private val appContext: Context) {
     var desiredWelcomeName: String = "Rider"
 
     @Volatile
+    var configuredFullRangeKm: Int = 100
+
+    @Volatile
     var userRequestedDisconnect: Boolean = false
         private set
+
+    // Dynamic charging rate tracking (for scooters without a dedicated charging flag byte)
+    private var chargeBaselinePct: Int? = null
+    private var chargeBaselineTimeMs: Long = 0L
+    private var lastObservedBatteryPct: Int? = null
 
     // Queue of edits made while offline — automatically flushed to scooter upon BLE connect
     private data class PendingEdit(val label: String, val packetProvider: () -> ByteArray)
@@ -155,12 +163,14 @@ class ScooterBleManager(private val appContext: Context) {
     private var activeMediaChar: BluetoothGattCharacteristic? = null
     private var currentTimeChar: BluetoothGattCharacteristic? = null
     private var batteryLevelChar: BluetoothGattCharacteristic? = null
+    private var isTvsSmartXonnectLink: Boolean = false
 
     private var scanJob: Job? = null
     private var connectJob: Job? = null
     private var connectTimeoutJob: Job? = null
     private var mtuFallbackJob: Job? = null
     private var fullSyncJob: Job? = null
+    private var tvsHeartbeatJob: Job? = null
     private var transferJob: Job? = null
     private var rssiJob: Job? = null
 
@@ -242,6 +252,24 @@ class ScooterBleManager(private val appContext: Context) {
 
     fun clearLogs() {
         _packetLogs.value = emptyList()
+    }
+
+    fun updateConfiguredFullRangeKm(rangeKm: Int) {
+        val clamped = rangeKm.coerceIn(40, 250)
+        configuredFullRangeKm = clamped
+        _telemetry.update { current ->
+            val pct = current.batteryPercent
+            if (pct != null && current.rangeSource != "Cluster DTE (0x13)") {
+                val estExact = (pct * clamped) / 100f
+                current.copy(
+                    estimatedRangeKm = kotlin.math.round(estExact).toInt(),
+                    estimatedRangeExactKm = estExact,
+                    rangeSource = "Est. (${clamped}km pack)"
+                )
+            } else {
+                current
+            }
+        }
     }
 
     /** Loads already-paired Bluetooth devices from Android Settings so bonded iQubes show immediately. */
@@ -489,12 +517,18 @@ class ScooterBleManager(private val appContext: Context) {
         connectTimeoutJob?.cancel()
         mtuFallbackJob?.cancel()
         fullSyncJob?.cancel()
+        tvsHeartbeatJob?.cancel()
+        tvsHeartbeatJob = null
         rssiJob?.cancel()
         rssiJob = null
         activeWriteChar = null
         activeMediaChar = null
         currentTimeChar = null
         batteryLevelChar = null
+        isTvsSmartXonnectLink = false
+        chargeBaselinePct = null
+        chargeBaselineTimeMs = 0L
+        lastObservedBatteryPct = null
         pendingWriteDeferred?.complete(false)
         pendingReadDeferred?.complete(null)
         pendingDescriptorDeferred?.complete(false)
@@ -578,8 +612,13 @@ class ScooterBleManager(private val appContext: Context) {
         }
         val cmdChar = activeWriteChar
         if (cmdChar != null) {
-            val customBytes = IqubeBleProtocol.encodeClusterTimeSync(now)
-            sent = writeCharacteristic(cmdChar, customBytes, "Cluster Time & Date Sync") || sent
+            val timeBytes = if (isTvsSmartXonnectLink) {
+                IqubeBleProtocol.encodeTvsTimeHeartbeat(now)
+            } else {
+                IqubeBleProtocol.encodeClusterTimeSync(now)
+            }
+            val label = if (isTvsSmartXonnectLink) "TVS Time Heartbeat (0x4A)" else "Cluster Time & Date Sync"
+            sent = writeCharacteristic(cmdChar, timeBytes, label) || sent
         }
         if (sent) {
             _telemetry.update { it.copy(lastTimeSyncedMs = System.currentTimeMillis()) }
@@ -587,8 +626,8 @@ class ScooterBleManager(private val appContext: Context) {
             appendLog(
                 PacketDirection.INFO,
                 "TIME",
-                IqubeBleProtocol.bytesToHexString(IqubeBleProtocol.encodeClusterTimeSync(now)),
-                "Encoded time frame (connect scooter to transmit)"
+                IqubeBleProtocol.bytesToHexString(IqubeBleProtocol.encodeTvsTimeHeartbeat(now)),
+                "Encoded TVS 0x4A time frame (connect vehicle to transmit)"
             )
         }
         return sent
@@ -596,14 +635,31 @@ class ScooterBleManager(private val appContext: Context) {
 
     fun sendCallAlert(status: CallStatus, callerName: String?, callerNumber: String?) {
         scope.launch {
-            val packet = IqubeBleProtocol.encodeCallAlert(status, callerName, callerNumber)
-            val label = "Call ${status.name}: ${callerName ?: callerNumber ?: "Unknown"}"
+            val display = callerName?.takeIf { it.isNotBlank() }
+                ?: callerNumber?.takeIf { it.isNotBlank() }
+                ?: "Incoming Call"
+            val packet = if (isTvsSmartXonnectLink) {
+                val text = when (status) {
+                    CallStatus.IDLE -> ""
+                    CallStatus.MISSED -> "Missed: $display"
+                    else -> display
+                }
+                IqubeBleProtocol.encodeTvsCallFrame(text)
+            } else {
+                IqubeBleProtocol.encodeCallAlert(status, callerName, callerNumber)
+            }
+            val label = "Call ${status.name}: $display"
             writeCommandOrLog(packet, label)
         }
     }
 
     fun sendAppNotification(appName: String, title: String, message: String): Boolean {
-        val packet = IqubeBleProtocol.encodeAppNotification(appName, title, message)
+        val packet = if (isTvsSmartXonnectLink) {
+            val compact = if (title.isNotBlank()) "$title: $message" else message
+            IqubeBleProtocol.encodeTvsMessageFrame(compact)
+        } else {
+            IqubeBleProtocol.encodeAppNotification(appName, title, message)
+        }
         val connected = _connectionState.value == BleConnectionState.CONNECTED && activeWriteChar != null
         scope.launch {
             writeCommandOrLog(packet, "Alert [$appName]: $title")
@@ -620,7 +676,12 @@ class ScooterBleManager(private val appContext: Context) {
 
     fun sendMediaInfo(media: MediaPlaybackState) {
         scope.launch {
-            val packet = IqubeBleProtocol.encodeMediaInfo(media)
+            val packet = if (isTvsSmartXonnectLink) {
+                val track = media.title.ifBlank { media.artist }.ifBlank { "Playing" }
+                IqubeBleProtocol.encodeTvsMediaFrame(track)
+            } else {
+                IqubeBleProtocol.encodeMediaInfo(media)
+            }
             writeCommandOrLog(packet, "Media: ${media.title}")
         }
     }
@@ -1028,14 +1089,33 @@ class ScooterBleManager(private val appContext: Context) {
         _discoveredServices.value = uiServices
         _connectionStatusDetail.value = "BLE Linked • ${services.size} GATT services"
 
+        val tvsService = services.firstOrNull { IqubeBleProtocol.isTvsSmartXonnectService(it.uuid) }
+        val tvsWriteChar = tvsService?.characteristics?.firstOrNull {
+            IqubeBleProtocol.isTvsWriteChar(it.uuid) &&
+                ((it.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0 ||
+                    (it.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0)
+        }
+        val tvsNotifyChar = tvsService?.characteristics?.firstOrNull {
+            IqubeBleProtocol.isTvsNotifyChar(it.uuid) &&
+                ((it.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0 ||
+                    (it.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0)
+        }
+
+        val allChars = services.flatMap { it.characteristics }
+        isTvsSmartXonnectLink = tvsService != null ||
+            allChars.any { IqubeBleProtocol.isTvsNotifyChar(it.uuid) || IqubeBleProtocol.isTvsWriteChar(it.uuid) }
+
+        _telemetry.update { it.copy(isTvsSmartXonnectDetected = isTvsSmartXonnectLink) }
+
         batteryLevelChar = gatt.getService(IqubeBleProtocol.BATTERY_SERVICE_UUID)
             ?.getCharacteristic(IqubeBleProtocol.BATTERY_LEVEL_CHAR_UUID)
         currentTimeChar = gatt.getService(IqubeBleProtocol.CURRENT_TIME_SERVICE_UUID)
             ?.getCharacteristic(IqubeBleProtocol.CURRENT_TIME_CHAR_UUID)
 
-        val allChars = services.flatMap { it.characteristics }
         activeWriteChar = activeProfile.commandWriteCharUuid.takeIf { it.isNotBlank() }
             ?.let { findCharByUuid(it) }
+            ?: tvsWriteChar
+            ?: allChars.firstOrNull { IqubeBleProtocol.isTvsWriteChar(it.uuid) }
             ?: allChars.firstOrNull { ch ->
                 ch.service.uuid != IqubeBleProtocol.BATTERY_SERVICE_UUID &&
                     ch.service.uuid != IqubeBleProtocol.CURRENT_TIME_SERVICE_UUID &&
@@ -1048,6 +1128,8 @@ class ScooterBleManager(private val appContext: Context) {
             ?: activeWriteChar
 
         val notifyTargets = buildList {
+            tvsNotifyChar?.let { add(it) }
+            allChars.filter { IqubeBleProtocol.isTvsNotifyChar(it.uuid) }.forEach { add(it) }
             batteryLevelChar?.let { add(it) }
             activeProfile.telemetryNotifyCharUuid.takeIf { it.isNotBlank() }
                 ?.let { findCharByUuid(it) }
@@ -1075,52 +1157,68 @@ class ScooterBleManager(private val appContext: Context) {
             .sortedByDescending { it.uuid in prioritizedReadUuids }
 
         fullSyncJob?.cancel()
+        tvsHeartbeatJob?.cancel()
         fullSyncJob = scope.launch {
             _syncStatus.update {
                 it.copy(
                     isSyncing = true,
-                    syncStepMessage = "Collecting scooter info (${readableChars.size} fields)…",
+                    syncStepMessage = if (isTvsSmartXonnectLink) {
+                        "TVS SmartXonnect detected! Subscribing to live telemetry…"
+                    } else {
+                        "Collecting device info (${readableChars.size} fields)…"
+                    },
                     pendingEditsCount = pendingEdits.size
                 )
             }
 
-            // 1. Collect all scooter info & readable characteristic values
+            // 1. Subscribe to ALL notify/indicate characteristics FIRST so we never miss TVS handshake responses
+            for (ch in notifyTargets) {
+                if (_connectionState.value != BleConnectionState.CONNECTED) break
+                enableNotifications(ch)
+                delay(70L)
+            }
+
+            // 2. If TVS SmartXonnect cluster detected (or TVS-named cluster), send 0x53 Hello + start 2s 0x4A Time Heartbeat!
+            val cmdChar = activeWriteChar
+            if (cmdChar != null && _connectionState.value == BleConnectionState.CONNECTED) {
+                if (isTvsSmartXonnectLink) {
+                    _syncStatus.update {
+                        it.copy(syncStepMessage = "Sending TVS 0x53 Hello & 0x4A Heartbeat…")
+                    }
+                    writeCharacteristic(
+                        cmdChar,
+                        IqubeBleProtocol.encodeTvsHelloFrame(),
+                        "TVS SmartXonnect Hello (0x53)"
+                    )
+                    delay(150L)
+                    syncTimeAndDateSuspend()
+                    startTvsHeartbeatLoop(cmdChar)
+                } else {
+                    syncTimeAndDateSuspend()
+                    writeCharacteristic(
+                        cmdChar,
+                        IqubeBleProtocol.encodeTelemetryPollRequest(),
+                        "Telemetry Refresh Poll"
+                    )
+                    delay(80L)
+                }
+            }
+
+            // 3. Collect all readable characteristic values (Model, Firmware, Hardware, Battery, custom fields)
+            _syncStatus.update {
+                it.copy(syncStepMessage = "Reading ${readableChars.size} hardware info fields…")
+            }
             var collectedCount = 0
             for (ch in readableChars) {
                 if (_connectionState.value != BleConnectionState.CONNECTED) break
                 val bytes = readCharacteristic(ch)
                 if (bytes != null) collectedCount++
-                delay(60L)
+                delay(55L)
             }
 
-            // 2. Subscribe to ALL notify/indicate characteristics for live telemetry streaming
-            _syncStatus.update {
-                it.copy(syncStepMessage = "Subscribing to ${notifyTargets.size} live streams…")
-            }
-            for (ch in notifyTargets) {
-                if (_connectionState.value != BleConnectionState.CONNECTED) break
-                enableNotifications(ch)
-                delay(80L)
-            }
-
-            // 3. Push phone -> scooter sync: Time/Date, Telemetry Poll, Welcome Name, TPMS & Queued Edits
-            _syncStatus.update {
-                it.copy(syncStepMessage = "Syncing time & user edits to scooter…")
-            }
-            syncTimeAndDateSuspend()
-
-            val cmdChar = activeWriteChar
+            // 4. Push user edits (Welcome Name + any queued edits)
             if (cmdChar != null && _connectionState.value == BleConnectionState.CONNECTED) {
-                // Request fresh telemetry snapshot from cluster
-                writeCharacteristic(
-                    cmdChar,
-                    IqubeBleProtocol.encodeTelemetryPollRequest(),
-                    "Telemetry Refresh Poll"
-                )
-                delay(80L)
-
-                // Sync Welcome Name if not already queued in pendingEdits
-                if (!pendingEdits.containsKey("welcome_name") && desiredWelcomeName.isNotBlank()) {
+                if (!isTvsSmartXonnectLink && !pendingEdits.containsKey("welcome_name") && desiredWelcomeName.isNotBlank()) {
                     writeCharacteristic(
                         cmdChar,
                         IqubeBleProtocol.encodeWelcomeName(desiredWelcomeName, activeProfile),
@@ -1129,7 +1227,6 @@ class ScooterBleManager(private val appContext: Context) {
                     delay(80L)
                 }
 
-                // Flush all edits made while disconnected
                 val queuedEntries = pendingEdits.entries.toList()
                 for ((key, edit) in queuedEntries) {
                     if (_connectionState.value != BleConnectionState.CONNECTED) break
@@ -1142,22 +1239,95 @@ class ScooterBleManager(private val appContext: Context) {
             }
 
             val now = System.currentTimeMillis()
+            val syncSummary = if (isTvsSmartXonnectLink) {
+                "TVS SmartXonnect Live • 2s Heartbeat Active • $collectedCount fields"
+            } else {
+                "Synced • $collectedCount info fields collected"
+            }
             _syncStatus.update {
                 it.copy(
                     isSyncing = false,
-                    syncStepMessage = "Synced • $collectedCount info fields collected",
+                    syncStepMessage = syncSummary,
                     lastFullSyncMs = now,
                     pendingEditsCount = pendingEdits.size
                 )
             }
-            _connectionStatusDetail.value = "Synced • ${services.size} services • $collectedCount fields"
+            _connectionStatusDetail.value = if (isTvsSmartXonnectLink) {
+                "TVS SmartXonnect • ${services.size} services"
+            } else {
+                "Synced • ${services.size} services • $collectedCount fields"
+            }
             appendLog(
                 PacketDirection.INFO,
                 "SYNC",
                 "",
-                "Full bidirectional sync complete ($collectedCount read, ${notifyTargets.size} subscribed)"
+                "Sync complete (TVS=$isTvsSmartXonnectLink, $collectedCount read, ${notifyTargets.size} subscribed)"
             )
         }
+    }
+
+    /**
+     * Continuously sends the 0x4A 12-hour time heartbeat every 2 seconds while connected
+     * to a TVS SmartXonnect cluster (matches official TVS Connect / Mtvs protocol so
+     * cluster stays linked and streams 0x13 battery/range & 0x11 ignition telemetry).
+     */
+    private fun startTvsHeartbeatLoop(writeChar: BluetoothGattCharacteristic) {
+        tvsHeartbeatJob?.cancel()
+        tvsHeartbeatJob = scope.launch {
+            var count = 0
+            while (_connectionState.value == BleConnectionState.CONNECTED && bluetoothGatt != null) {
+                delay(2_000L)
+                if (_connectionState.value != BleConnectionState.CONNECTED) break
+                val frame = IqubeBleProtocol.encodeTvsTimeHeartbeat(Calendar.getInstance())
+                val logNote = if (count == 0 || count % 30 == 0) "TVS 0x4A Heartbeat (#${count + 1})" else null
+                val ok = writeCharacteristic(writeChar, frame, logNote)
+                if (ok) {
+                    count++
+                    _telemetry.update {
+                        it.copy(
+                            heartbeatCount = count,
+                            lastTimeSyncedMs = System.currentTimeMillis()
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun updateChargingRateAndEstimate(newBatteryPct: Int, nowMs: Long): Triple<Boolean?, Int?, Int?> {
+        val prevPct = lastObservedBatteryPct
+        lastObservedBatteryPct = newBatteryPct
+
+        if (chargeBaselinePct == null) {
+            chargeBaselinePct = newBatteryPct
+            chargeBaselineTimeMs = nowMs
+            return Triple(null, null, null)
+        }
+
+        val basePct = chargeBaselinePct ?: newBatteryPct
+        if (newBatteryPct < basePct) {
+            // Battery dropped -> riding/discharging, reset charging tracker
+            chargeBaselinePct = newBatteryPct
+            chargeBaselineTimeMs = nowMs
+            return Triple(false, null, null)
+        }
+
+        if (newBatteryPct > basePct) {
+            val deltaPct = newBatteryPct - basePct
+            val elapsedMin = ((nowMs - chargeBaselineTimeMs) / 60_000f).coerceAtLeast(0.5f)
+            val pctPerMin = deltaPct / elapsedMin
+            val to80 = if (newBatteryPct < 80 && pctPerMin > 0.01f) {
+                ((80 - newBatteryPct) / pctPerMin).toInt().coerceIn(1, 600)
+            } else null
+            val to100 = if (newBatteryPct < 100 && pctPerMin > 0.01f) {
+                ((100 - newBatteryPct) / pctPerMin).toInt().coerceIn(1, 900)
+            } else null
+            return Triple(true, to80, to100)
+        }
+
+        // Same battery % as baseline; preserve existing charging state unless prev dropped
+        val wasRising = prevPct != null && newBatteryPct > prevPct
+        return Triple(if (wasRising) true else null, null, null)
     }
 
     private fun handleIncomingBytes(uuid: UUID, value: ByteArray) {
@@ -1214,6 +1384,12 @@ class ScooterBleManager(private val appContext: Context) {
         val note = when (decoded) {
             is IqubeBleProtocol.DecodedNotification.BatteryLevel ->
                 "Battery: ${decoded.percent}%"
+            is IqubeBleProtocol.DecodedNotification.TvsBatteryAndRange ->
+                "TVS 0x13: Batt=${decoded.batteryPercent ?: "--"}% DTE=${decoded.dteRangeKmExact?.let { "%.1f km".format(it) } ?: "--"}"
+            is IqubeBleProtocol.DecodedNotification.TvsIgnitionState ->
+                "TVS 0x11: Ignition ${if (decoded.ignitionOn) "ON" else "OFF"}"
+            is IqubeBleProtocol.DecodedNotification.TvsRawFrame ->
+                "TVS Frame ${decoded.dataIdHex}"
             is IqubeBleProtocol.DecodedNotification.ChargingStatus ->
                 "Charge=${if (decoded.isCharging) "ON" else "OFF"} Batt=${decoded.batteryPercent ?: "--"}%"
             is IqubeBleProtocol.DecodedNotification.FuelStatus ->
@@ -1231,7 +1407,85 @@ class ScooterBleManager(private val appContext: Context) {
 
         when (decoded) {
             is IqubeBleProtocol.DecodedNotification.BatteryLevel -> {
-                _telemetry.update { it.copy(batteryPercent = decoded.percent, lastPacketReceivedMs = now) }
+                val (detectedCharging, to80, to100) = updateChargingRateAndEstimate(decoded.percent, now)
+                _telemetry.update { current ->
+                    val fallbackRangeExact = current.estimatedRangeExactKm
+                        ?: ((decoded.percent / 100f) * configuredFullRangeKm)
+                    val fallbackSource = current.rangeSource
+                        ?: "Est. (${configuredFullRangeKm}km pack)"
+                    current.copy(
+                        batteryPercent = decoded.percent,
+                        estimatedRangeExactKm = fallbackRangeExact,
+                        estimatedRangeKm = fallbackRangeExact.toInt(),
+                        rangeSource = fallbackSource,
+                        isCharging = detectedCharging ?: current.isCharging,
+                        minutesTo80Percent = to80 ?: current.minutesTo80Percent,
+                        minutesTo100Percent = to100 ?: current.minutesTo100Percent,
+                        lastPacketReceivedMs = now
+                    )
+                }
+            }
+            is IqubeBleProtocol.DecodedNotification.TvsBatteryAndRange -> {
+                val batt = decoded.batteryPercent
+                val (detectedCharging, to80, to100) = if (batt != null) {
+                    updateChargingRateAndEstimate(batt, now)
+                } else Triple(null, null, null)
+
+                _telemetry.update { current ->
+                    val effectiveBatt = batt ?: current.batteryPercent
+                    val exactRange = decoded.dteRangeKmExact
+                        ?: effectiveBatt?.let { (it / 100f) * configuredFullRangeKm }
+                        ?: current.estimatedRangeExactKm
+                    val rangeSource = when {
+                        decoded.dteRangeKmExact != null -> "Cluster DTE (0x13)"
+                        effectiveBatt != null -> "Est. (${configuredFullRangeKm}km pack)"
+                        else -> current.rangeSource
+                    }
+                    // TVS iQube keeps streaming 0x13 while plugged in even with ignition OFF
+                    val inferredCharging = detectedCharging ?: current.isCharging
+                    val chargeModeText = when {
+                        inferredCharging == true -> "Charging Detected (Rising SoC)"
+                        current.ignitionOn == false -> "Ignition OFF • Cluster Streaming (Plugged In / Standby)"
+                        current.ignitionOn == true -> "Ignition ON • Riding / Ready"
+                        else -> "TVS 0x13 Telemetry Live"
+                    }
+                    current.copy(
+                        batteryPercent = effectiveBatt,
+                        estimatedRangeExactKm = exactRange,
+                        estimatedRangeKm = exactRange?.toInt(),
+                        rangeSource = rangeSource,
+                        isCharging = inferredCharging,
+                        chargeMode = chargeModeText,
+                        minutesTo80Percent = to80 ?: current.minutesTo80Percent,
+                        minutesTo100Percent = to100 ?: current.minutesTo100Percent,
+                        lastTvsDataIdHex = "0x13",
+                        lastPacketReceivedMs = now
+                    )
+                }
+            }
+            is IqubeBleProtocol.DecodedNotification.TvsIgnitionState -> {
+                _telemetry.update { current ->
+                    current.copy(
+                        ignitionOn = decoded.ignitionOn,
+                        chargeMode = if (decoded.ignitionOn) {
+                            "Ignition ON • Active Ride"
+                        } else if (current.isCharging == true) {
+                            "Charging ON (Ignition OFF)"
+                        } else {
+                            "Ignition OFF • Parked / Plugged In"
+                        },
+                        lastTvsDataIdHex = "0x11",
+                        lastPacketReceivedMs = now
+                    )
+                }
+            }
+            is IqubeBleProtocol.DecodedNotification.TvsRawFrame -> {
+                _telemetry.update {
+                    it.copy(
+                        lastTvsDataIdHex = decoded.dataIdHex,
+                        lastPacketReceivedMs = now
+                    )
+                }
             }
             is IqubeBleProtocol.DecodedNotification.ChargingStatus -> {
                 _telemetry.update {
@@ -1239,6 +1493,8 @@ class ScooterBleManager(private val appContext: Context) {
                         batteryPercent = decoded.batteryPercent ?: it.batteryPercent,
                         isCharging = decoded.isCharging,
                         estimatedRangeKm = decoded.estimatedRangeKm ?: it.estimatedRangeKm,
+                        estimatedRangeExactKm = decoded.estimatedRangeKm?.toFloat() ?: it.estimatedRangeExactKm,
+                        rangeSource = if (decoded.estimatedRangeKm != null) "Cluster BLE" else it.rangeSource,
                         chargeMode = if (decoded.isCharging) "AC Charger Connected" else "Standby",
                         lastPacketReceivedMs = now
                     )
@@ -1311,7 +1567,11 @@ class ScooterBleManager(private val appContext: Context) {
             val address = device.address ?: return
             cachedDevices[address] = device
             val name = result.scanRecord?.deviceName ?: device.name ?: "BLE Device"
-            val (isVehicle, badge) = VehicleClassifier.classifyScanBadge(name)
+            val advertisedUuids = result.scanRecord?.serviceUuids.orEmpty().map { it.uuid }
+            val hasTvsUuid = advertisedUuids.any { IqubeBleProtocol.isTvsSmartXonnectService(it) }
+            val (baseIsVehicle, baseBadge) = VehicleClassifier.classifyScanBadge(name)
+            val isVehicle = baseIsVehicle || hasTvsUuid
+            val badge = if (hasTvsUuid && !baseIsVehicle) "TVS SmartXonnect" else baseBadge
             val bonded = device.bondState == BluetoothDevice.BOND_BONDED
 
             _scannedDevices.update { current ->
@@ -1368,6 +1628,9 @@ class ScooterBleManager(private val appContext: Context) {
             } else {
                 rssiJob?.cancel()
                 mtuFallbackJob?.cancel()
+                tvsHeartbeatJob?.cancel()
+                fullSyncJob?.cancel()
+                isTvsSmartXonnectLink = false
                 val wasConnecting = _connectionState.value == BleConnectionState.CONNECTING
                 val shouldRetry = !userRequestedDisconnect &&
                     status != BluetoothGatt.GATT_SUCCESS &&
@@ -1414,7 +1677,13 @@ class ScooterBleManager(private val appContext: Context) {
                 } else {
                     _connectionState.value = BleConnectionState.DISCONNECTED
                     _discoveredServices.value = emptyList()
-                    _telemetry.update { it.copy(rssiDbm = null) }
+                    _telemetry.update {
+                        it.copy(
+                            rssiDbm = null,
+                            isTvsSmartXonnectDetected = false,
+                            heartbeatCount = 0
+                        )
+                    }
                     if (!userRequestedDisconnect && status != BluetoothGatt.GATT_SUCCESS) {
                         val msg = humanReadableGattError(status)
                         _bluetoothError.value = msg

@@ -103,6 +103,7 @@ object VehicleClassifier {
         connectedDeviceName: String?,
         pairedDeviceName: String?,
         deviceInfo: ScooterDeviceInfo,
+        hasTvsSmartXonnectService: Boolean = false,
         manualCategoryOverrideKey: String,
         selectedColorName: String
     ): DetectedVehicleProfile {
@@ -123,7 +124,11 @@ object VehicleClassifier {
         ).joinToString(" ").lowercase()
 
         val manualCategory = VehicleCategory.fromKey(manualCategoryOverrideKey)
-        val autoCategory = detectAutoCategory(combinedSignature, hasConnectedDevice = !rawName.isNullOrBlank())
+        val autoCategory = detectAutoCategory(
+            signature = combinedSignature,
+            hasConnectedDevice = !rawName.isNullOrBlank(),
+            hasTvsSmartXonnectService = hasTvsSmartXonnectService
+        )
         val effectiveCategory = manualCategory ?: autoCategory
 
         val isConnected = connectionState == BleConnectionState.CONNECTED
@@ -141,6 +146,7 @@ object VehicleClassifier {
         }
 
         val detectedBrand = deviceInfo.manufacturer?.takeIf { it.isNotBlank() }
+            ?: if (hasTvsSmartXonnectService) "TVS Motor" else null
             ?: detectBrandFromText(combinedSignature)
             ?: effectiveCategory.brand
 
@@ -148,6 +154,7 @@ object VehicleClassifier {
             category = effectiveCategory,
             isConnected = isConnected,
             isManualOverride = manualCategory != null,
+            hasTvsSmartXonnectService = hasTvsSmartXonnectService,
             rawName = rawName,
             manufacturer = deviceInfo.manufacturer
         )
@@ -170,8 +177,8 @@ object VehicleClassifier {
             displayTitle = displayTitle,
             brand = detectedBrand,
             powertrain = effectiveCategory.powertrain,
-            isVerifiedTvs = effectiveCategory.isTvs,
-            isVerifiedVehicle = effectiveCategory.isVehicle,
+            isVerifiedTvs = effectiveCategory.isTvs || hasTvsSmartXonnectService,
+            isVerifiedVehicle = effectiveCategory.isVehicle || hasTvsSmartXonnectService,
             verificationLabel = verificationLabel,
             verificationDetail = verificationDetail,
             tankOrBatterySpec = specText,
@@ -183,8 +190,12 @@ object VehicleClassifier {
         )
     }
 
-    private fun detectAutoCategory(signature: String, hasConnectedDevice: Boolean): VehicleCategory {
-        if (!hasConnectedDevice && signature.isBlank()) {
+    private fun detectAutoCategory(
+        signature: String,
+        hasConnectedDevice: Boolean,
+        hasTvsSmartXonnectService: Boolean
+    ): VehicleCategory {
+        if (!hasConnectedDevice && signature.isBlank() && !hasTvsSmartXonnectService) {
             return VehicleCategory.TVS_IQUBE_EV
         }
         return when {
@@ -194,7 +205,7 @@ object VehicleClassifier {
                 signature.contains("ronin") || signature.contains("rr310") ||
                 signature.contains("rtr") -> VehicleCategory.TVS_APACHE_MOTORCYCLE
             signature.contains("iqube") -> VehicleCategory.TVS_IQUBE_EV
-            signature.contains("tvs") || signature.contains("smartx") -> {
+            hasTvsSmartXonnectService || signature.contains("tvs") || signature.contains("smartx") -> {
                 if (signature.contains("petrol") || signature.contains("ice") || signature.contains("125")) {
                     VehicleCategory.TVS_JUPITER_PETROL
                 } else {
@@ -259,6 +270,7 @@ object VehicleClassifier {
         category: VehicleCategory,
         isConnected: Boolean,
         isManualOverride: Boolean,
+        hasTvsSmartXonnectService: Boolean,
         rawName: String?,
         manufacturer: String?
     ): Pair<String, String> {
@@ -266,12 +278,13 @@ object VehicleClassifier {
             return "READY TO VERIFY" to "Connect via Bluetooth to auto-verify TVS, other vehicles, or any BLE device"
         }
         val mfgNote = manufacturer?.takeIf { it.isNotBlank() }?.let { " • Mfg: $it" } ?: ""
+        val gattNote = if (hasTvsSmartXonnectService) " • SmartXonnect GATT" else ""
         val overrideNote = if (isManualOverride) " (Manual Profile)" else ""
         return when {
-            category.isTvs && category.powertrain == PowertrainType.ELECTRIC ->
-                "VERIFIED TVS EV" to "Authentic TVS Electric signature matched$mfgNote$overrideNote"
-            category.isTvs && category.powertrain == PowertrainType.PETROL ->
-                "VERIFIED TVS PETROL" to "TVS SmartXonnect petrol vehicle detected$mfgNote$overrideNote"
+            (category.isTvs || hasTvsSmartXonnectService) && category.powertrain == PowertrainType.ELECTRIC ->
+                "VERIFIED TVS EV" to "TVS SmartXonnect Electric cluster matched$gattNote$mfgNote$overrideNote"
+            (category.isTvs || hasTvsSmartXonnectService) && category.powertrain == PowertrainType.PETROL ->
+                "VERIFIED TVS PETROL" to "TVS SmartXonnect petrol vehicle detected$gattNote$mfgNote$overrideNote"
             category.isVehicle && category.powertrain == PowertrainType.ELECTRIC ->
                 "VERIFIED EV VEHICLE" to "Non-TVS electric vehicle detected$mfgNote$overrideNote"
             category.isVehicle && category.powertrain == PowertrainType.PETROL ->

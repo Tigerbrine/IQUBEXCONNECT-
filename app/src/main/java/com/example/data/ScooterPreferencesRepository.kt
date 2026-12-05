@@ -27,6 +27,7 @@ data class ScooterUserSettings(
     val pairedScooterName: String = "",
     val vehicleCategoryOverride: String = "",
     val vehicleColorName: String = "",
+    val configuredFullRangeKm: Int = 100,
     val autoConnectEnabled: Boolean = true,
     val welcomeName: String = "Rider",
     val savedWallpaperPath: String = "",
@@ -46,6 +47,7 @@ class ScooterPreferencesRepository(private val context: Context) {
         val PAIRED_NAME = stringPreferencesKey("paired_name")
         val VEHICLE_CATEGORY_OVERRIDE = stringPreferencesKey("vehicle_category_override")
         val VEHICLE_COLOR_NAME = stringPreferencesKey("vehicle_color_name")
+        val CONFIGURED_FULL_RANGE_KM = intPreferencesKey("configured_full_range_km")
         val AUTO_CONNECT = booleanPreferencesKey("auto_connect")
         val WELCOME_NAME = stringPreferencesKey("welcome_name")
         val WALLPAPER_PATH = stringPreferencesKey("wallpaper_path")
@@ -93,6 +95,7 @@ class ScooterPreferencesRepository(private val context: Context) {
             pairedScooterName = prefs[Keys.PAIRED_NAME] ?: "",
             vehicleCategoryOverride = prefs[Keys.VEHICLE_CATEGORY_OVERRIDE] ?: "",
             vehicleColorName = prefs[Keys.VEHICLE_COLOR_NAME] ?: "",
+            configuredFullRangeKm = prefs[Keys.CONFIGURED_FULL_RANGE_KM] ?: 100,
             autoConnectEnabled = prefs[Keys.AUTO_CONNECT] ?: true,
             welcomeName = prefs[Keys.WELCOME_NAME] ?: "Rider",
             savedWallpaperPath = prefs[Keys.WALLPAPER_PATH] ?: "",
@@ -165,6 +168,12 @@ class ScooterPreferencesRepository(private val context: Context) {
     suspend fun saveVehicleColorName(colorName: String) {
         context.scooterDataStore.edit { prefs ->
             prefs[Keys.VEHICLE_COLOR_NAME] = colorName
+        }
+    }
+
+    suspend fun saveConfiguredFullRangeKm(rangeKm: Int) {
+        context.scooterDataStore.edit { prefs ->
+            prefs[Keys.CONFIGURED_FULL_RANGE_KM] = rangeKm.coerceIn(40, 300)
         }
     }
 

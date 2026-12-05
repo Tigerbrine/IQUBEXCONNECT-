@@ -76,15 +76,17 @@ class ScooterViewModel(application: Application) : AndroidViewModel(application)
         connectionState,
         connectedDeviceName,
         deviceInfo,
+        telemetry,
         settings
-    ) { state, connName, info, userSettings ->
+    ) { state, connName, info, telemetryState, userSettings ->
         VehicleClassifier.classify(
             connectionState = state,
             connectedDeviceName = connName,
             pairedDeviceName = userSettings.pairedScooterName,
             deviceInfo = info,
             manualCategoryOverrideKey = userSettings.vehicleCategoryOverride,
-            selectedColorName = userSettings.vehicleColorName
+            selectedColorName = userSettings.vehicleColorName,
+            hasTvsSmartXonnectService = telemetryState.isTvsSmartXonnectDetected
         )
     }.stateIn(
         scope = viewModelScope,
@@ -95,7 +97,8 @@ class ScooterViewModel(application: Application) : AndroidViewModel(application)
             pairedDeviceName = null,
             deviceInfo = com.example.model.ScooterDeviceInfo(),
             manualCategoryOverrideKey = "",
-            selectedColorName = ""
+            selectedColorName = "",
+            hasTvsSmartXonnectService = false
         )
     )
 
@@ -132,6 +135,7 @@ class ScooterViewModel(application: Application) : AndroidViewModel(application)
                 ClusterRelayHub.quickReplyMessage = userSettings.quickReplyMessage
                 ClusterRelayHub.autoQuickReplyEnabled = userSettings.autoQuickReplyOnReject
                 bleManager.desiredWelcomeName = userSettings.welcomeName
+                bleManager.updateConfiguredFullRangeKm(userSettings.configuredFullRangeKm)
                 bleManager.rebindProtocolCharacteristics(userSettings.protocolProfile)
 
                 if (userSettings.savedWallpaperPath.isNotBlank() && _wallpaperByteSize.value == null) {
@@ -245,6 +249,14 @@ class ScooterViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             prefsRepo.saveVehicleColorName(colorName)
             _snackbarMessages.tryEmit("Vehicle color updated to $colorName")
+        }
+    }
+
+    fun setConfiguredFullRangeKm(rangeKm: Int) {
+        bleManager.updateConfiguredFullRangeKm(rangeKm)
+        viewModelScope.launch {
+            prefsRepo.saveConfiguredFullRangeKm(rangeKm)
+            _snackbarMessages.tryEmit("Pack range calibrated to $rangeKm km")
         }
     }
 
