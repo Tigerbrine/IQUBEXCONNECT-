@@ -1,0 +1,57 @@
+<resources>
+    <string name="app_name">iQubeXConnect</string>
+    <string name="app_brand_display">IQUBEXCONNECT</string>
+    <string name="notification_listener_label">iQubeXConnect Cluster Relay</string>
+
+    <!-- Navigation Tabs -->
+    <string name="nav_cockpit">Cockpit</string>
+    <string name="nav_relay">Relay</string>
+    <string name="nav_studio">Studio</string>
+    <string name="nav_ble_lab">BLE Lab</string>
+
+    <!-- Connection States -->
+    <string name="ble_disconnected">Disconnected</string>
+    <string name="ble_scanning">Scanning BLE…</string>
+    <string name="ble_connecting">Connecting…</string>
+    <string name="ble_connected">Connected</string>
+    <string name="ble_connect_action">Connect Scooter</string>
+    <string name="ble_disconnect_action">Disconnect</string>
+    <string name="ble_scan_title">Nearby BLE Scooters</string>
+    <string name="ble_auto_connect">Auto-Connect Near Scooter</string>
+
+    <!-- Dashboard Telemetry -->
+    <string name="speed_unit_kmh">km/h</string>
+    <string name="speed_source_gps">Phone GPS</string>
+    <string name="speed_source_cluster">Cluster BLE</string>
+    <string name="charging_status_title">Charging Status</string>
+    <string name="charging_on">CHARGING ON</string>
+    <string name="charging_off">NOT CHARGING</string>
+    <string name="charging_awaiting">Awaiting BLE</string>
+    <string name="est_range_label">Est. Range</string>
+    <string name="battery_label">Battery</string>
+    <string name="tpms_title">Tyre Pressure (TPMS)</string>
+    <string name="tpms_front">Front</string>
+    <string name="tpms_rear">Rear</string>
+    <string name="tpms_low_alert">Low Tyre Pressure Alert</string>
+    <string name="sync_time_now">Sync Time &amp; Date</string>
+
+    <!-- Relay: Calls, Notifications, Nav, Media -->
+    <string name="relay_call_title">Call Alert &amp; Joystick Reject</string>
+    <string name="relay_notifications_title">SMS &amp; App Alerts</string>
+    <string name="relay_nav_title">Turn-by-Turn Navigation</string>
+    <string name="relay_media_title">Music &amp; Media Controls</string>
+    <string name="grant_notification_access">Enable Notification Access</string>
+    <string name="grant_permissions">Grant Required Permissions</string>
+
+    <!-- Studio: Wallpaper, Welcome Name & Photo -->
+    <string name="studio_wallpaper_title">Custom Cluster Wallpaper</string>
+    <string name="studio_welcome_name_title">Welcome Name</string>
+    <string name="studio_welcome_photo_title">Welcome Boot Photo</string>
+    <string name="studio_select_photo">Choose from Gallery</string>
+    <string name="studio_send_to_scooter">Send to Scooter</string>
+    <string name="studio_save_name">Save to Cluster</string>
+
+    <!-- BLE Hex Lab -->
+    <string name="ble_lab_title">BLE Protocol &amp; Hex Lab</string>
+    <string name="ble_lab_subtitle">Map captured TVS Connect hex packets &amp; GATT UUIDs</string>
+</resources>
